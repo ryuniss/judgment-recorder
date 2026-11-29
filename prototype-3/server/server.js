@@ -40,6 +40,9 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   // 웹에서 가져온 이미지의 출처(가능한 범위): 이미지 주소, 끌어온 페이지, 사이트, 가져온 방식
   // 판단에 붙는 선택 정보: 어떤 기준으로 봤는지(1·2·3순위 / none=기준에 없음), 어느 대화 발화에 답한 것인지
   "ALTER TABLE node_judgments ADD COLUMN criterion_ref TEXT", "ALTER TABLE node_judgments ADD COLUMN utterance_id TEXT",
+  // 입력 취소와 판단 변화를 구분: entry='undone'(되돌리기) | 'input_correction'(같은 이미지를 10초 안에 다시 누름) | NULL(판단)
+  // 분석에서 판단 변화는 entry IS NULL인 기록만 센다. 지우지 않고 남겨 두어 실수 입력도 따로 볼 수 있다.
+  "ALTER TABLE node_judgments ADD COLUMN entry TEXT", "ALTER TABLE node_judgments ADD COLUMN entry_at TEXT",
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
@@ -49,7 +52,9 @@ const okCode = (c) => typeof c === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(c) &
 
 // ---------- 상태 조회 ----------
 // 2차 DBR 원래 Q6 문장. 문장이 정해지면 환경 변수 Q6_TEXT에 그대로 넣는다(비우면 질문 지시 없이 판단만 알린다).
-const Q6_TEXT = (process.env.Q6_TEXT || "").trim();
+// 기본 비활성화: Q6_ON=1일 때만 쓴다(문장이 있어도 꺼져 있음). 매 판단마다 묻는 것은 기록 부담을 되살리므로.
+const Q6_TEXT = process.env.Q6_ON === "1" ? (process.env.Q6_TEXT || "").trim() : "";
+const QUICK_FIX_MS = 10_000;
 // 판단 단어: '다음에 이 이미지로 무엇을 하나'로 나눈다(확정 정도: Goel 1995 / 확신: Christensen & Ball 2017).
 // 1·2차의 선택·보류·제외 기록은 DB에 그대로 두고, 새 기록만 아래 단어를 쓴다.
 const LABELS = ["이걸로 갈게요", "더 탐색할래요", "아직 모르겠어요", "빼요"];
@@ -66,7 +71,7 @@ function state(code, { rawLimit = 12 } = {}) {
   const session = currentSession(code);
   const sid = session?.id ?? "";
   const criteria = db.prepare("SELECT * FROM criteria WHERE session_id=? ORDER BY created_at").all(sid);
-  const history = db.prepare("SELECT * FROM node_judgments WHERE session_id=? ORDER BY created_at").all(sid);
+  const history = db.prepare("SELECT * FROM node_judgments WHERE session_id=? AND entry IS NULL ORDER BY created_at").all(sid);
   const nodes = db.prepare("SELECT * FROM nodes WHERE session_id=? ORDER BY created_at").all(sid).map((n) => {
     const h = history.filter((j) => j.node_id === n.id);
     return { id: n.id, letter: n.letter, name: n.name, origin: n.origin, created_at: n.created_at,
@@ -135,7 +140,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v15.html";
+const VIEW_URI = "ui://judgment/canvas-v16.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -152,7 +157,8 @@ const RULES = `판단 기록 캔버스 규칙:
 - 판단(이걸로 갈게요·더 탐색할래요·아직 모르겠어요·빼요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
 - 이미지는 알파벳(A, B…)으로 가리킨다. 학생이 이미지 내용을 물으면 view_image로 본다. 이 대화에서 이미 본 이미지는 다시 부르지 않는다.
 - 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/기준/방향/불명확). 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
-- 판단 창·기준 창을 연 뒤에는 "창에서 직접 적어 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
+- 한 발화를 note_judgment와 note_summary에 겹쳐 올리지 않는다. 학생에게 판단 이유를 다시 묻지 않는다.
+- 판단 창·기준 창을 연 뒤에는 "창에서 직접 골라 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
 - 대화에서 결론·결정·새로 알게 된 점이 나오면(학생이 말했거나 동의한 것) 스스로 note_summary로 한두 문장 올린다(관련 이미지·콘셉트 연결). 한 응답에 최대 하나, 단순한 질문·답에는 올리지 않는다. 학생에게 확인을 재촉하지 않는다(학생 확인 전엔 학생 판단이 아님).${RECORD_TURNS ? "\n- 매 응답 끝에 record_turn(학생 메시지와 내 답을 그대로) 한 번." : ""}`;
 
 function mcpFor(code) {
@@ -437,6 +443,10 @@ function mcpFor(code) {
     const s = currentSession(code);
     if (!s || !db.prepare("SELECT 1 FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id)) return err("이미지를 찾지 못했어요.");
     const jid = id();
+    // 같은 이미지를 10초 안에 다시 누르면 앞의 것은 판단 변화가 아니라 입력 정정으로 표시한다(운영 정의, QUICK_FIX_MS)
+    const prev = db.prepare("SELECT id, created_at FROM node_judgments WHERE node_id=? AND session_id=? AND entry IS NULL ORDER BY created_at DESC LIMIT 1").get(node_id, s.id);
+    if (prev && Date.now() - Date.parse(prev.created_at) < QUICK_FIX_MS)
+      db.prepare("UPDATE node_judgments SET entry='input_correction', entry_at=? WHERE id=?").run(now(), prev.id);
     db.prepare("INSERT INTO node_judgments(id,node_id,session_id,label,reason,author,created_at,criterion_ref,utterance_id) VALUES(?,?,?,?,?,?,?,?,?)")
       .run(jid, node_id, s.id, label, (reason || "").trim() || null, "student", now(), criterion_ref ?? null, utterance_id ?? null);
     // 대화 판단 후보에 답한 것이면 연결: AI 분류(kind)와 학생이 고른 판단(confirmed_label)을 함께 남긴다
@@ -462,14 +472,14 @@ function mcpFor(code) {
   });
 
   registerAppTool(server, "app_undo_judgment", {
-    description: "학생이 잘못 누른 판단을 되돌림(기록 자체는 events에 남음)",
+    description: "학생이 잘못 누른 판단을 되돌림(지우지 않고 entry='undone'으로 표시, 판단 변화로 세지 않음)",
     inputSchema: { judgment_id: z.string() },
     _meta: appOnly,
   }, async ({ judgment_id }) => {
     const s = currentSession(code);
     const j = s && db.prepare("SELECT * FROM node_judgments WHERE id=? AND session_id=?").get(judgment_id, s.id);
     if (!j) return err("판단 기록을 찾지 못했어요.");
-    db.prepare("DELETE FROM node_judgments WHERE id=?").run(judgment_id);
+    db.prepare("UPDATE node_judgments SET entry='undone', entry_at=? WHERE id=?").run(now(), judgment_id);
     db.prepare("UPDATE utterances SET status='proposed', confirmed_label=NULL, node_judgment_id=NULL, resolved_at=NULL WHERE node_judgment_id=?").run(judgment_id);
     logEvent(code, s.id, "judgment_undo", j);
     return ok("ok");

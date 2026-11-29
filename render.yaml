@@ -21,7 +21,9 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
-      - key: Q6_TEXT  # 2차 DBR 원래 Q6 문장. 비우면 판단 뒤 질문 지시를 보내지 않는다
+      - key: Q6_ON  # 기본 꺼짐. "1"일 때만 판단 뒤 Q6 질문(매 판단마다 묻는 것은 기록 부담이 커서 3차에서는 끔)
+        value: "0"
+      - key: Q6_TEXT  # 2차 DBR 원래 Q6 문장(Q6_ON=1일 때만 쓰임)
         sync: false
     # 무료 플랜: DB는 서버 폴더의 data.sqlite3에 생기고, 재시작·재배포 때 비워진다(로그인 확인용).
     # 기록을 남기려면 유료 플랜으로 바꾸고 아래 두 블록을 함께 켠다.
