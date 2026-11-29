@@ -52,6 +52,13 @@ async function say(text) { // 대화창에 학생 메시지로 보낸다(버튼�
   catch { toast("대화창에 보내지 못했어요. 직접 입력해 주세요."); }
 }
 const hostOf = (u) => { try { return new URL(u).hostname; } catch { return ""; } };
+function undoToast(text, undo) {
+  document.querySelectorAll(".toast.undo").forEach((x) => x.remove());
+  const el = document.createElement("div"); el.className = "toast undo"; el.setAttribute("role", "status");
+  el.innerHTML = `${esc(text)} 기록했어요 <button type="button">되돌리기</button>`;
+  el.querySelector("button").onclick = () => { el.remove(); undo(); };
+  document.body.appendChild(el); setTimeout(() => el.remove(), 6000);
+}
 function toast(t) {
   document.querySelector(".toast")?.remove();
   const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.appendChild(d);
@@ -227,16 +234,26 @@ function panelHtml(nd) {
     ${clustersOf(nd.id).length ? `<p class="mut">내 묶음: ${clustersOf(nd.id).map((c) => `<button class="ghost" data-cl="${c.id}">${esc(c.label)}</button>`).join(" ")}</p>` : ""}
     <div class="row"><button class="sec" data-act="talk">대화창에 '${esc(nd.letter)}에 대해 이야기하기' 보내기</button>
       <button class="sec" data-act="child">여기서 이어서 올리기</button></div>
-    <div><p style="font-weight:700;font-size:14px;margin-bottom:6px">판단 <span class="mut" style="font-weight:400">지금: ${esc(lb ?? "판단 전")}</span></p>
-      <div class="labels" role="group" aria-label="판단">${Object.keys(LABELS).map((k) => `<button type="button" aria-pressed="false" data-label="${k}" title="${LABELS[k]}">${k}</button>`).join("")}</div>
-      <p class="mut" id="lh" style="margin-top:6px">고르면 뜻이 여기 보여요.</p></div>
-    <label class="f">이유 (적지 않아도 기록돼요)<textarea id="reason" rows="3" placeholder="내 말로 짧게"></textarea></label>
-    <button class="primary" id="saveJ" disabled>판단 기록</button>
+    ${judgeBlock(nd)}
     ${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").map((u) =>
       `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)} · ${esc(u.kind)}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
       `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:#111">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
+}
+
+// 판단: 누르면 바로 기록. 이유·기준은 고르지 않아도 되고, 대화에서 이미 말한 이유는 연결해서 보여 준다
+function judgeBlock(nd) {
+  const j = nd.judgment, lb = j?.label;
+  const said = (S.utterances || []).find((u) => u.node_judgment_id && u.node_judgment_id === j?.id);
+  const crit = (S.current_criteria || []);
+  return `<div class="judge" data-jid="${esc(j?.id ?? "")}"><p style="font-weight:700;font-size:14px;margin-bottom:6px">판단 <span class="mut" style="font-weight:400">누르면 바로 기록돼요</span></p>
+    <div class="labels" role="group" aria-label="판단">${Object.keys(LABELS).map((k) => `<button type="button" aria-pressed="${lb === k}" data-label="${k}" title="${LABELS[k]}"><b>${k}</b><span>${LABELS[k]}</span></button>`).join("")}</div>
+    ${j && LABELS[lb] ? `<div class="jextra">
+      ${said ? `<p class="mut">대화에서 한 말: "${esc(said.words)}"</p>` : ""}
+      ${crit.length ? `<p class="mut" style="margin:6px 0 4px">어떤 기준으로 봤나요? <span>· 선택</span></p><div class="chips">${crit.map((c) => `<button type="button" class="chip" data-cref="${c.rank ?? 1}" aria-pressed="${j.criterion_ref === String(c.rank ?? 1)}" title="${esc(c.text)}">${c.rank ?? 1}순위 · ${esc(c.text.length > 14 ? c.text.slice(0, 14) + "…" : c.text)}</button>`).join("")}<button type="button" class="chip" data-cref="none" aria-pressed="${j.criterion_ref === "none"}">기준에 없는 이유</button></div>` : ""}
+      <label class="f" style="margin-top:8px"><span class="mut" style="font-weight:400">이유 · 선택${said ? " (대화에서 이미 말했다면 안 적어도 돼요)" : ""}</span><textarea id="reason" rows="2" placeholder="내 말로 짧게">${esc(j.reason ?? "")}</textarea></label>
+    </div>` : ""}</div>`;
 }
 
 function ideaPanelHtml(i) {
@@ -445,34 +462,41 @@ function bind() {
     ip.querySelector("#keep").onclick = () => done(true);
     ip.querySelector("#drop").onclick = () => done(false);
   }
-  const panel = root.querySelector(".panel #saveJ")?.closest(".panel");
+  const panel = root.querySelector(".panel .judge")?.closest(".panel");
   if (panel) {
-    let label = null;
-    const save = panel.querySelector("#saveJ");
-    panel.querySelectorAll("[data-label]").forEach((b) => (b.onclick = () => {
-      label = b.dataset.label;
-      panel.querySelectorAll("[data-label]").forEach((x) => x.setAttribute("aria-pressed", x === b));
-      panel.querySelector("#lh").textContent = `${label}: ${LABELS[label]}`; save.disabled = false;
-    }));
     panel.querySelectorAll("[data-unot]").forEach((b) => (b.onclick = async () => {
       try { S = await call("app_dismiss_utterance", { utterance_id: b.dataset.unot }); } catch (e) { return toast(e.message); }
       toast("이미지 판단으로는 남기지 않았어요. 한 말은 기록에 남아요"); render();
     }));
-    save.onclick = async () => {
-      save.disabled = true;
-      const nd = nodeById(sel), reason = panel.querySelector("#reason").value;
+    const jid = () => panel.querySelector(".judge").dataset.jid;
+    panel.querySelectorAll("[data-label]").forEach((b) => (b.onclick = async () => {
+      const nd = nodeById(sel), label = b.dataset.label;
+      if (nd.judgment?.label === label) return;
+      panel.querySelectorAll("[data-label]").forEach((x) => (x.disabled = true));
       const pu = pendingUtt(nd.id).at(-1);
-      try { S = await call("app_set_judgment", { node_id: nd.id, label, reason, ...(pu ? { utterance_id: pu.id } : {}) }); } catch (e) { save.disabled = false; return toast(e.message); }
+      try { S = await call("app_set_judgment", { node_id: nd.id, label, ...(pu ? { utterance_id: pu.id } : {}) }); }
+      catch (e) { panel.querySelectorAll("[data-label]").forEach((x) => (x.disabled = false)); return toast(e.message); }
       judgeCtx = null;
-      const msg = `${tagOf(nd)}: 학생이 '${label}'(으)로 기록. ${reason.trim() ? `학생이 적은 이유: "${reason.trim()}"` : "이유는 적지 않음."}`;
-      if (q6) {
-        await tellModel(`${summary()}\n${msg}\n이 판단을 평가하지 말고, 다음 질문만 이 문장 그대로 하세요: "${q6}"`);
-        await say(`${tagOf(nd)}을(를) '${label}'(으)로 기록했어요.`);
-      } else {
-        await tellModel(`${summary()}\n${msg}`);
-        toast(`${nd.letter} → ${label} 기록했어요`);
-      }
+      const j = nodeById(nd.id).judgment;
+      const msg = `${tagOf(nd)}: 학생이 '${label}'(으)로 기록.${pu ? ` (대화에서 한 말: "${pu.words}")` : ""}`;
+      if (q6) { await tellModel(`${summary()}\n${msg}\n이 판단을 평가하지 말고, 다음 질문만 이 문장 그대로 하세요: "${q6}"`); await say(`${tagOf(nd)}을(를) '${label}'(으)로 기록했어요.`); }
+      else await tellModel(`${summary()}\n${msg}`);
       render();
+      undoToast(`${nd.letter} → ${label}`, async () => {
+        try { S = await call("app_undo_judgment", { judgment_id: j.id }); } catch (e) { return toast(e.message); }
+        await tellModel(`${summary()}\n학생이 ${nd.letter}의 '${label}' 기록을 되돌렸습니다.`); render();
+      });
+    }));
+    panel.querySelectorAll("[data-cref]").forEach((b) => (b.onclick = async () => {
+      const v = b.getAttribute("aria-pressed") === "true" ? "" : b.dataset.cref;
+      try { S = await call("app_update_judgment", { judgment_id: jid(), criterion_ref: v }); } catch (e) { return toast(e.message); }
+      render();
+    }));
+    const rs = panel.querySelector("#reason");
+    if (rs) rs.onchange = async () => {
+      try { S = await call("app_update_judgment", { judgment_id: jid(), reason: rs.value }); } catch (e) { return toast(e.message); }
+      const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${rs.value.trim()}"`);
+      toast("이유를 남겼어요"); render();
     };
   }
   bindDrop();
@@ -894,8 +918,10 @@ function demoCall(name, a) {
   }
   if (name === "app_set_node_name") { const n = S.nodes.find((x) => x.id === a.node_id); n.name = a.name.trim() || null; return S; }
   if (name === "app_add_node") { const id = "n" + (S.nodes.length + 1); S.nodes.push({ id, letter: nextLetter(), name: a.name || null, parents: a.group_id ? [] : a.parents, group_id: a.group_id ?? null, origin: a.origin, image_url: a.image, source: a.source ? { ...a.source, host: hostOf(a.source.url || "") } : null, created_at: T, judgment: null, history: [] }); if (a.group_id) S.groups.find((g) => g.id === a.group_id).members.push(id); S.focus_node_id = id; }
-  if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { label: a.label, reason: a.reason?.trim() || null, created_at: T }; n.judgment = j; n.history.push(j);
-    const u = S.utterances?.find((x) => x.id === a.utterance_id); if (u) { u.status = "confirmed"; u.confirmed_label = a.label; } }
+  if (name === "app_update_judgment") { for (const n of S.nodes) for (const h of n.history) if (h.id === a.judgment_id) { if (a.reason !== undefined) h.reason = a.reason.trim() || null; if (a.criterion_ref !== undefined) h.criterion_ref = a.criterion_ref || null; } return S; }
+  if (name === "app_undo_judgment") { for (const n of S.nodes) { const k = n.history.findIndex((h) => h.id === a.judgment_id); if (k >= 0) { n.history.splice(k, 1); n.judgment = n.history.at(-1) || null; } } for (const u of S.utterances || []) if (u.node_judgment_id === a.judgment_id) { u.status = "proposed"; u.confirmed_label = null; u.node_judgment_id = null; } return S; }
+  if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { id: "j" + Math.random().toString(36).slice(2), label: a.label, reason: a.reason?.trim() || null, criterion_ref: a.criterion_ref ?? null, created_at: T }; n.judgment = j; n.history.push(j);
+    if (a.utterance_id) for (const u of S.utterances || []) if (u.node_id === a.node_id && u.status === "proposed") { u.status = "confirmed"; u.confirmed_label = a.label; u.node_judgment_id = j.id; } }
   if (name === "app_dismiss_utterance") { const u = S.utterances.find((x) => x.id === a.utterance_id); u.status = "not_image"; }
   if (name === "app_save_criterion") {
     if (a.proposal_id) S.proposal = null;

@@ -38,6 +38,8 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   "ALTER TABLE ideas ADD COLUMN kind TEXT NOT NULL DEFAULT 'idea'", "ALTER TABLE ideas ADD COLUMN about TEXT",
   "ALTER TABLE nodes ADD COLUMN group_id TEXT",
   // 웹에서 가져온 이미지의 출처(가능한 범위): 이미지 주소, 끌어온 페이지, 사이트, 가져온 방식
+  // 판단에 붙는 선택 정보: 어떤 기준으로 봤는지(1·2·3순위 / none=기준에 없음), 어느 대화 발화에 답한 것인지
+  "ALTER TABLE node_judgments ADD COLUMN criterion_ref TEXT", "ALTER TABLE node_judgments ADD COLUMN utterance_id TEXT",
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
@@ -133,7 +135,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v14.html";
+const VIEW_URI = "ui://judgment/canvas-v15.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -429,19 +431,48 @@ function mcpFor(code) {
 
   registerAppTool(server, "app_set_judgment", {
     description: "학생이 고른 이미지 판단 저장(이력으로 쌓임)",
-    inputSchema: { node_id: z.string(), label: z.enum(LABELS), reason: z.string().max(2000).optional(), utterance_id: z.string().optional() },
+    inputSchema: { node_id: z.string(), label: z.enum(LABELS), reason: z.string().max(2000).optional(), utterance_id: z.string().optional(), criterion_ref: z.enum(["1", "2", "3", "none"]).optional() },
     _meta: appOnly,
-  }, async ({ node_id, label, reason, utterance_id }) => {
+  }, async ({ node_id, label, reason, utterance_id, criterion_ref }) => {
     const s = currentSession(code);
     if (!s || !db.prepare("SELECT 1 FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id)) return err("이미지를 찾지 못했어요.");
     const jid = id();
-    db.prepare("INSERT INTO node_judgments(id,node_id,session_id,label,reason,author,created_at) VALUES(?,?,?,?,?,?,?)")
-      .run(jid, node_id, s.id, label, (reason || "").trim() || null, "student", now());
+    db.prepare("INSERT INTO node_judgments(id,node_id,session_id,label,reason,author,created_at,criterion_ref,utterance_id) VALUES(?,?,?,?,?,?,?,?,?)")
+      .run(jid, node_id, s.id, label, (reason || "").trim() || null, "student", now(), criterion_ref ?? null, utterance_id ?? null);
     // 대화 판단 후보에 답한 것이면 연결: AI 분류(kind)와 학생이 고른 판단(confirmed_label)을 함께 남긴다
     // 같은 이미지에 확인 전 후보가 여럿이면 학생의 이 판단 하나로 함께 답한 것으로 본다
     if (utterance_id) db.prepare("UPDATE utterances SET status='confirmed', confirmed_label=?, node_judgment_id=?, resolved_at=? WHERE session_id=? AND node_id=? AND status='proposed'")
       .run(label, jid, now(), s.id, node_id);
     return ok("기록했습니다.");
+  });
+
+  // 한 번 눌러 기록한 판단에 이유·기준을 나중에 덧붙이거나(선택), 잘못 누른 것을 되돌린다
+  registerAppTool(server, "app_update_judgment", {
+    description: "학생이 방금 기록한 판단에 이유나 기준을 덧붙임(선택)",
+    inputSchema: { judgment_id: z.string(), reason: z.string().max(2000).optional(), criterion_ref: z.enum(["1", "2", "3", "none", ""]).optional() },
+    _meta: appOnly,
+  }, async ({ judgment_id, reason, criterion_ref }) => {
+    const s = currentSession(code);
+    const j = s && db.prepare("SELECT * FROM node_judgments WHERE id=? AND session_id=?").get(judgment_id, s.id);
+    if (!j) return err("판단 기록을 찾지 못했어요.");
+    if (reason !== undefined) db.prepare("UPDATE node_judgments SET reason=? WHERE id=?").run(reason.trim() || null, judgment_id);
+    if (criterion_ref !== undefined) db.prepare("UPDATE node_judgments SET criterion_ref=? WHERE id=?").run(criterion_ref || null, judgment_id);
+    logEvent(code, s.id, "judgment_detail", { judgment_id, reason: reason !== undefined, criterion_ref: criterion_ref ?? null });
+    return ok("ok");
+  });
+
+  registerAppTool(server, "app_undo_judgment", {
+    description: "학생이 잘못 누른 판단을 되돌림(기록 자체는 events에 남음)",
+    inputSchema: { judgment_id: z.string() },
+    _meta: appOnly,
+  }, async ({ judgment_id }) => {
+    const s = currentSession(code);
+    const j = s && db.prepare("SELECT * FROM node_judgments WHERE id=? AND session_id=?").get(judgment_id, s.id);
+    if (!j) return err("판단 기록을 찾지 못했어요.");
+    db.prepare("DELETE FROM node_judgments WHERE id=?").run(judgment_id);
+    db.prepare("UPDATE utterances SET status='proposed', confirmed_label=NULL, node_judgment_id=NULL, resolved_at=NULL WHERE node_judgment_id=?").run(judgment_id);
+    logEvent(code, s.id, "judgment_undo", j);
+    return ok("ok");
   });
 
   registerAppTool(server, "app_dismiss_utterance", {
