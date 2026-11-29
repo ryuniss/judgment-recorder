@@ -58,6 +58,8 @@ const QUICK_FIX_MS = 10_000;
 // 판단 단어: '다음에 이 이미지로 무엇을 하나'로 나눈다(확정 정도: Goel 1995 / 확신: Christensen & Ball 2017).
 // 1·2차의 선택·보류·제외 기록은 DB에 그대로 두고, 새 기록만 아래 단어를 쓴다.
 const LABELS = ["이걸로 갈게요", "더 탐색할래요", "아직 모르겠어요", "빼요"];
+// 배포 전에 열린 캔버스(이전 화면)가 보내는 1·2차 단어도 저장은 되게 받는다. 단어는 바꾸지 않고 그대로 남긴다(분석에서 구분).
+const LEGACY_LABELS = ["선택", "보류", "제외"];
 const TARGETS = ["image", "element", "criterion", "direction", "unclear"];
 const UKINDS = ["유지", "제외", "부분 수정", "기준 변경"];
 const CHANGES = ["구체화", "바뀜", "새 기준 추가", "순위 변경", "아직 구분하기 어려워요"];
@@ -437,7 +439,7 @@ function mcpFor(code) {
 
   registerAppTool(server, "app_set_judgment", {
     description: "학생이 고른 이미지 판단 저장(이력으로 쌓임)",
-    inputSchema: { node_id: z.string(), label: z.enum(LABELS), reason: z.string().max(2000).optional(), utterance_id: z.string().optional(), criterion_ref: z.enum(["1", "2", "3", "none"]).optional() },
+    inputSchema: { node_id: z.string(), label: z.enum([...LABELS, ...LEGACY_LABELS]), reason: z.string().max(2000).optional(), utterance_id: z.string().optional(), criterion_ref: z.enum(["1", "2", "3", "none"]).optional() },
     _meta: appOnly,
   }, async ({ node_id, label, reason, utterance_id, criterion_ref }) => {
     const s = currentSession(code);
