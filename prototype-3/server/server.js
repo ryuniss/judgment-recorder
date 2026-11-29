@@ -12,6 +12,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { registerAppTool, registerAppResource, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { fetchImage, FetchError } from "./webfetch.js";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -25,7 +26,9 @@ db.exec(fs.readFileSync(path.join(DIR, "schema.sql"), "utf8"));
 // 추가 열: 기준 순위(1·2·3), 콘셉트와의 연결(학생 작성)
 for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAULT 1", "ALTER TABLE criteria ADD COLUMN basis TEXT", "ALTER TABLE nodes ADD COLUMN thumb_id TEXT",
   "ALTER TABLE ideas ADD COLUMN kind TEXT NOT NULL DEFAULT 'idea'", "ALTER TABLE ideas ADD COLUMN about TEXT",
-  "ALTER TABLE nodes ADD COLUMN group_id TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
+  "ALTER TABLE nodes ADD COLUMN group_id TEXT",
+  // 웹에서 가져온 이미지의 출처(가능한 범위): 이미지 주소, 끌어온 페이지, 사이트, 가져온 방식
+  "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
 const now = () => new Date().toISOString();
@@ -52,6 +55,7 @@ function state(code, { rawLimit = 12 } = {}) {
     const h = history.filter((j) => j.node_id === n.id);
     return { id: n.id, letter: n.letter, name: n.name, origin: n.origin, created_at: n.created_at,
       image_url: n.image_id ? `${PUBLIC_URL}/img/${n.image_id}` : null, parents: JSON.parse(n.parents || "[]"), group_id: n.group_id ?? null,
+      source: n.source_url || n.source_host ? { url: n.source_url, page: n.source_page, host: n.source_host, via: n.source_via } : null,
       judgment: h.at(-1) || null, history: h };
   });
   const focus = db.prepare("SELECT payload FROM events WHERE session_id=? AND type='focus' ORDER BY created_at DESC LIMIT 1").get(sid);
@@ -100,12 +104,19 @@ function summaryText(s) {
 // 아직 기준이 없으면 대화 AI에게 매번 되돌려 알린다
 const NO_SESSION = (code) => (currentSession(code) ? "" :
   "\n[주의] 아직 1순위 기준이 없습니다. 다음 응답에서 이미지나 아이디어를 만들지 말고 open_canvas를 불러 학생이 기준부터 적게 하세요.");
+// 웹 이미지 가져오기 속도 제한: 참여자당 1분에 20번
+const fetchHits = new Map();
+function fetchQuota(code) {
+  const t = Date.now(), arr = (fetchHits.get(code) || []).filter((x) => t - x < 60_000);
+  if (arr.length >= 20) return false;
+  arr.push(t); fetchHits.set(code, arr); return true;
+}
 const logEvent = (code, sid, type, payload) =>
   db.prepare("INSERT INTO events(id,code,session_id,type,payload,created_at) VALUES(?,?,?,?,?,?)").run(id(), code, sid ?? null, type, JSON.stringify(payload ?? {}), now());
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v11.html";
+const VIEW_URI = "ui://judgment/canvas-v12.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -335,9 +346,10 @@ function mcpFor(code) {
     description: "학생이 올린 이미지와 학생이 고른 출처 저장",
     inputSchema: { image: z.string().max(8_000_000), thumb: z.string().max(1_000_000).optional().describe("AI가 볼 축소본(768px)"), name: z.string().max(60).optional(),
       group_id: z.string().optional().describe("생성 묶음에 넣을 때. 출처는 묶음 단위라 parents는 무시"),
-      parents: z.array(z.string()).max(12), origin: z.enum(["버튼", "끌어다 놓기", "한꺼번에"]) },
+      parents: z.array(z.string()).max(12), origin: z.enum(["버튼", "끌어다 놓기", "한꺼번에", "웹에서 끌어다 놓기", "붙여넣기"]),
+      source: z.object({ url: z.string().max(4096).optional(), page: z.string().max(4096).optional(), via: z.string().max(40).optional() }).optional() },
     _meta: appOnly,
-  }, async ({ image, thumb, name, parents, origin, group_id }) => {
+  }, async ({ image, thumb, name, parents, origin, group_id, source }) => {
     const s = currentSession(code);
     if (!s) return err("먼저 디자인 콘셉트와 판단 기준을 적어 주세요.");
     const m = image.match(/^data:(image\/(png|jpeg|webp|gif));base64,(.+)$/);
@@ -353,8 +365,11 @@ function mcpFor(code) {
     const tid = tm ? id() : null;
     if (tm) db.prepare("INSERT INTO images(id,code,mime,data,created_at) VALUES(?,?,?,?,?)").run(tid, code, tm[1], Buffer.from(tm[3], "base64"), t);
     const nid = id();
-    db.prepare("INSERT INTO nodes(id,session_id,letter,name,image_id,thumb_id,parents,origin,author,created_at,group_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-      .run(nid, s.id, letterFor(count), (name || "").trim() || null, iid, tid, JSON.stringify(group_id ? [] : parents.filter((p) => known.has(p))), origin, "student", t, group_id ?? null);
+    const host = (() => { try { return new URL(source?.url || source?.page || "").hostname || null; } catch { return null; } })();
+    const okUrl = (u) => (u && /^https?:\/\//i.test(u) ? u : null); // data:·blob: 주소는 저장하지 않는다
+    db.prepare("INSERT INTO nodes(id,session_id,letter,name,image_id,thumb_id,parents,origin,author,created_at,group_id,source_url,source_page,source_host,source_via) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(nid, s.id, letterFor(count), (name || "").trim() || null, iid, tid, JSON.stringify(group_id ? [] : parents.filter((p) => known.has(p))), origin, "student", t, group_id ?? null,
+        okUrl(source?.url), okUrl(source?.page), host, source?.via ?? null);
     logEvent(code, s.id, "focus", { node_id: nid });
     return ok(`${letterFor(count)}를 올렸습니다.`);
   });
@@ -400,6 +415,30 @@ function mcpFor(code) {
     if (!text.trim()) return err("콘셉트를 적어 주세요.");
     db.prepare("INSERT INTO concepts(id,session_id,text,author,created_at) VALUES(?,?,?,?,?)").run(id(), s.id, text.trim(), "student", now());
     return ok("콘셉트를 기록했습니다.");
+  });
+
+  // 웹 이미지 끌어다 놓기: 학생이 놓은 이미지 주소를 서버가 대신 받아 화면에 돌려준다(아직 저장하지 않음).
+  // 화면에서 학생이 '올리기'를 눌러야 app_add_node로 실제 이미지가 저장된다 → 외부 링크에 의존하지 않고, 학생이 고른 것만 남는다.
+  registerAppTool(server, "app_fetch_image", {
+    description: "끌어다 놓은 웹 이미지 주소를 서버가 가져와 data URL로 돌려준다(보안 검사 포함, 저장 안 함)",
+    inputSchema: { url: z.string().max(4096), page: z.string().max(4096).optional() },
+    _meta: appOnly,
+  }, async ({ url, page }) => {
+    const s = currentSession(code);
+    if (!s) return err("먼저 디자인 콘셉트와 판단 기준을 적어 주세요.");
+    if (!fetchQuota(code)) return err("잠깐 사이에 너무 많이 가져왔어요. 조금 뒤에 다시 시도해 주세요.");
+    const host = (() => { try { return new URL(url).hostname; } catch { return null; } })();
+    try {
+      const r = await fetchImage(url, { referer: /^https?:\/\//i.test(page || "") ? page : undefined });
+      logEvent(code, s.id, "web_fetch", { ok: true, host, bytes: r.data.length, mime: r.mime });
+      console.log(`[web_fetch] ok host=${host} bytes=${r.data.length} mime=${r.mime}`);
+      return { content: [{ type: "text", text: "ok" }], structuredContent: { data: `data:${r.mime};base64,${r.data.toString("base64")}`, mime: r.mime, final_url: r.finalUrl } };
+    } catch (e) {
+      const codeName = e instanceof FetchError ? e.code : "network";
+      logEvent(code, s.id, "web_fetch", { ok: false, host, reason: codeName });
+      console.log(`[web_fetch] fail host=${host} reason=${codeName}`);
+      return err(e instanceof FetchError ? e.message : "이미지를 가져오지 못했어요");
+    }
   });
 
   registerAppTool(server, "app_add_group", {

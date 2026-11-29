@@ -46,6 +46,7 @@ async function say(text) { // 대화창에 학생 메시지로 보낸다(버튼�
   try { await app.sendMessage({ role: "user", content: [{ type: "text", text }] }); }
   catch { toast("대화창에 보내지 못했어요. 직접 입력해 주세요."); }
 }
+const hostOf = (u) => { try { return new URL(u).hostname; } catch { return ""; } };
 function toast(t) {
   document.querySelector(".toast")?.remove();
   const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.appendChild(d);
@@ -157,7 +158,7 @@ function render() {
     ${prop ? `<div class="prop"><span class="tag">정리 제안 · 확인 전</span><span class="t">${esc(prop.text)}</span>
       <button class="sec" data-act="prop-ok">확인하고 기록</button><button class="ghost" data-act="prop-no">넘기기</button></div>` : ""}
     <div class="tools"><span class="cnt">이미지 ${n}개${nm ? ` · 메모·정리 ${nm}개` : ""}</span>
-      <span class="hint">AI로 만든 결과는 버튼으로 올리거나 캔버스에 끌어다 놓아요</span>
+      <span class="hint">AI로 만든 결과는 버튼으로 올리거나, 웹 페이지에서 바로 끌어다 놓거나, 복사해서 ⌘V로 붙여 넣어요</span>
       <div class="zoom"><button data-act="zout" aria-label="축소">−</button><span>${Math.round(scale * 100)}%</span><button data-act="zin" aria-label="확대">+</button></div>
       <button class="sec" data-act="fit">한눈에 보기</button>
       ${Object.keys(S.positions || {}).length ? `<button class="ghost" data-act="relayout">자동 정렬</button>` : ""}
@@ -214,6 +215,7 @@ function panelHtml(nd) {
     ${judgeCtx && judgeCtx.target === nd.id ? `<p class="note">대화에서${judgeCtx.why ? ` (${esc(judgeCtx.why)})` : ""}${judgeCtx.words ? `: "${esc(judgeCtx.words)}"` : ""} — 판단을 직접 골라 주세요.</p>` : ""}
     ${nd.image_url ? `<img class="big" src="${esc(nd.image_url)}" alt="">` : ""}
     <p class="mut">${grp ? `${esc(grp.letter)} · ` : ""}출처: ${from.length ? from.map((f) => esc(tagOf(f))).join(" + ") : "처음 시작"}${grp?.parents_auto ? " (자동 · 확인 전)" : ""} · ${esc(nd.origin ?? "")}로 올림</p>
+    ${nd.source?.host ? `<p class="mut">가져온 곳: ${nd.source.url ? `<a href="${esc(nd.source.url)}" target="_blank" rel="noopener noreferrer">${esc(nd.source.host)}</a>` : esc(nd.source.host)}</p>` : ""}
     ${clustersOf(nd.id).length ? `<p class="mut">내 묶음: ${clustersOf(nd.id).map((c) => `<button class="ghost" data-cl="${c.id}">${esc(c.label)}</button>`).join(" ")}</p>` : ""}
     <div class="row"><button class="sec" data-act="talk">대화창에 '${esc(nd.letter)}에 대해 이야기하기' 보내기</button>
       <button class="sec" data-act="child">여기서 이어서 올리기</button></div>
@@ -491,7 +493,8 @@ function bindDrop() {
   const vp = root.querySelector("#vp"); if (!vp) return;
   let target = null;
   const over = (e) => {
-    if (![...(e.dataTransfer?.types || [])].includes("Files")) return;
+    const ty = [...(e.dataTransfer?.types || [])];
+    if (!ty.includes("Files") && !ty.includes("text/uri-list") && !ty.includes("text/html")) return;
     e.preventDefault(); vp.classList.add("drag");
     const el = document.elementFromPoint(e.clientX, e.clientY)?.closest?.(".node");
     const t = el?.dataset.node || null;
@@ -510,10 +513,71 @@ function bindDrop() {
     const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith("image/"));
     const on = !!target, parents = target ? [target] : (S.focus_node_id ? [S.focus_node_id] : []);
     target = null;
-    if (!fs.length) return toast("이미지 파일을 끌어다 놓아 주세요. 웹 페이지의 이미지는 먼저 저장해요.");
+    if (!fs.length) return importWeb(webImageFrom(e.dataTransfer), parents, on);
     if (fs.length > 1) openBatch(fs, parents, "한꺼번에", on); else openSource(fs[0], parents, "끌어다 놓기", on);
   });
 }
+
+// ---------- 웹 이미지 끌어다 놓기 · 붙여넣기 ----------
+// 끌어온 데이터에서 이미지 주소를 찾는다: text/uri-list → text/html의 <img>(srcset 가장 큰 것) → text/plain
+function webImageFrom(dt) {
+  if (!dt) return null;
+  const html = dt.getData("text/html") || "";
+  let url = null, page = null;
+  if (html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const img = doc.querySelector("img");
+    if (img) {
+      const set = (img.getAttribute("srcset") || "").split(",").map((x) => x.trim().split(/\s+/)).filter((x) => x[0])
+        .map(([u, w]) => ({ u, w: parseFloat(w) || 1 })).sort((a, b) => b.w - a.w);
+      url = set[0]?.u || img.getAttribute("src");
+    }
+    const a = doc.querySelector("a[href]"); if (a && !url) url = a.getAttribute("href");
+    page = doc.querySelector("base[href]")?.getAttribute("href") || null;
+  }
+  if (!url) url = (dt.getData("text/uri-list") || "").split(/\r?\n/).find((l) => l && !l.startsWith("#")) || null;
+  if (!url) { const t = (dt.getData("text/plain") || "").trim(); if (/^(https?:|data:image\/)/i.test(t)) url = t; }
+  if (url && page) { try { url = new URL(url, page).toString(); } catch { /* 그대로 */ } }
+  return url ? { url: url.trim(), page } : null;
+}
+
+const WEB_FAIL = "이미지에서 오른쪽 클릭 → '이미지 복사' 후, 캔버스를 한 번 누르고 ⌘V(Ctrl+V)로 붙여 넣어 주세요. 안 되면 저장해서 [이미지 올리기]로 올려 주세요.";
+function webFail(why) {
+  const scrim = document.createElement("div"); scrim.className = "scrim";
+  scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="이미지를 가져오지 못했어요"><h2>이 이미지는 바로 가져오지 못했어요</h2>
+    ${why ? `<p class="mut">${esc(why)}</p>` : ""}<p>${esc(WEB_FAIL)}</p>
+    <div class="row"><button class="primary" id="up">이미지 올리기</button><button class="sec" id="cancel">닫기</button></div></div>`;
+  document.body.appendChild(scrim);
+  scrim.querySelector("#cancel").onclick = () => scrim.remove();
+  scrim.querySelector("#up").onclick = () => { scrim.remove(); pickFile(S.focus_node_id ? [S.focus_node_id] : []); };
+}
+function dataUrlToFile(d) {
+  const [head, b64] = d.split(","), mime = head.match(/data:([^;]+)/)?.[1] || "image/png";
+  const bin = atob(b64), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new File([u8], "web", { type: mime });
+}
+async function importWeb(hit, parents, on) {
+  if (!hit?.url) return webFail("끌어온 것에서 이미지를 찾지 못했어요.");
+  const { url, page } = hit;
+  if (/^data:image\/(png|jpe?g|webp|gif|avif)/i.test(url)) return openSource(dataUrlToFile(url), parents, "웹에서 끌어다 놓기", on, { via: "data" });
+  if (!/^https?:\/\//i.test(url)) return webFail(url.startsWith("blob:") ? "이 사이트는 이미지를 브라우저 안에서만 쓰는 주소(blob)로 보여 줘서 밖으로 가져올 수 없어요." : "이미지 주소가 아니에요.");
+  const wait = document.createElement("div"); wait.className = "toast"; wait.textContent = "웹 이미지를 가져오는 중…"; document.body.appendChild(wait);
+  let r;
+  try { r = await call("app_fetch_image", { url, ...(page ? { page } : {}) }); }
+  catch (e) { wait.remove(); return webFail(e.message); }
+  wait.remove();
+  openSource(dataUrlToFile(r.data), parents, "웹에서 끌어다 놓기", on, { url: r.final_url || url, ...(page ? { page } : {}), via: "drop" });
+}
+// 붙여넣기: 이미지(복사한 이미지)는 그대로, 주소 글자는 웹에서 가져오기
+document.addEventListener("paste", (e) => {
+  if (!S?.session || mode !== "canvas" || document.querySelector(".scrim") || e.target.closest?.("input, textarea, [contenteditable]")) return;
+  const parents = S?.focus_node_id ? [S.focus_node_id] : [];
+  const fs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+  if (fs.length) { e.preventDefault(); return fs.length > 1 ? openBatch(fs, parents, "붙여넣기") : openSource(fs[0], parents, "붙여넣기", false, { via: "paste" }); }
+  const hit = webImageFrom(e.clipboardData);
+  if (hit) { e.preventDefault(); importWeb(hit, parents, false); }
+});
 
 function shrink(file, max = 1400, q = 0.86) {
   return new Promise((res, rej) => {
@@ -534,7 +598,7 @@ function shrink(file, max = 1400, q = 0.86) {
   });
 }
 
-async function openSource(file, preset, origin, dropOn = false) {
+async function openSource(file, preset, origin, dropOn = false, source = null) {
   let data, thumb;
   try { data = await shrink(file); thumb = await shrink(file, 768, 0.8); } catch (e) { return toast(e.message); }
   const chosen = new Set(preset.filter((p) => nodeById(p)));
@@ -542,6 +606,7 @@ async function openSource(file, preset, origin, dropOn = false) {
   const scrim = document.createElement("div"); scrim.className = "scrim";
   scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="이미지 올리기">
     <h2>새 이미지 ${esc(nextLetter())}</h2><img class="prev" src="${data}" alt="">
+    ${source?.url ? `<p class="mut">가져온 곳: ${esc(hostOf(source.url))} · 이미지는 이 캔버스에 저장돼요(링크가 사라져도 남아요). 판단은 아직 하지 않은 상태로 올라가요.</p>` : ""}
     <label class="f">이름 (선택)<input type="text" id="nm" maxlength="40" placeholder="예: 벽 반사"></label>
     <div><p style="font-weight:700;font-size:14px">어디서 이어졌나요? <span class="mut" style="font-weight:400">여러 개 고를 수 있어요</span></p>
       ${auto ? `<p class="mut">${dropOn ? "놓은 이미지" : "마지막으로 이야기한 이미지"}를 미리 골라 두었어요. 맞지 않으면 바꿔 주세요.</p>` : ""}
@@ -558,7 +623,7 @@ async function openSource(file, preset, origin, dropOn = false) {
   scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
   scrim.querySelector("#ok").onclick = async (e) => {
     e.target.disabled = true;
-    try { S = await call("app_add_node", { image: data, thumb, name: scrim.querySelector("#nm").value, parents: [...chosen], origin }); }
+    try { S = await call("app_add_node", { image: data, thumb, name: scrim.querySelector("#nm").value, parents: [...chosen], origin, ...(source ? { source } : {}) }); }
     catch (err) { e.target.disabled = false; return toast(err.message); }
     scrim.remove();
     const nd = S.nodes.at(-1); sel = nd.id;
@@ -786,7 +851,13 @@ function demoCall(name, a) {
   if (name === "app_save_session") { S = DEMO(); S.focus_node_id = null; S.nodes = []; S.ideas = []; S.proposal = null; S.session = { intent: a.intent };
     S.criteria = a.criteria.map((c, k) => ({ id: "c" + k, rank: c.rank, change_type: "처음", status: "confirmed", text: c.text, basis: c.basis, created_at: T }));
     S.current_criteria = S.criteria.map((c) => ({ text: c.text, rank: c.rank })); S.current_criterion = S.current_criteria[0]; }
-  if (name === "app_add_node") { const id = "n" + (S.nodes.length + 1); S.nodes.push({ id, letter: nextLetter(), name: a.name || null, parents: a.group_id ? [] : a.parents, group_id: a.group_id ?? null, origin: a.origin, image_url: a.image, created_at: T, judgment: null, history: [] }); if (a.group_id) S.groups.find((g) => g.id === a.group_id).members.push(id); S.focus_node_id = id; }
+  if (name === "app_fetch_image") {
+    if (/fail|blocked|127\.0\.0\.1/.test(a.url)) throw new Error("내부망이나 예약된 주소는 가져올 수 없어요");
+    const c = document.createElement("canvas"); c.width = 320; c.height = 240; const g = c.getContext("2d");
+    g.fillStyle = "#2a6"; g.fillRect(0, 0, 320, 240); g.fillStyle = "#fff"; g.font = "24px sans-serif"; g.fillText("웹 이미지", 100, 128);
+    return { data: c.toDataURL("image/png"), mime: "image/png", final_url: a.url };
+  }
+  if (name === "app_add_node") { const id = "n" + (S.nodes.length + 1); S.nodes.push({ id, letter: nextLetter(), name: a.name || null, parents: a.group_id ? [] : a.parents, group_id: a.group_id ?? null, origin: a.origin, image_url: a.image, source: a.source ? { ...a.source, host: hostOf(a.source.url || "") } : null, created_at: T, judgment: null, history: [] }); if (a.group_id) S.groups.find((g) => g.id === a.group_id).members.push(id); S.focus_node_id = id; }
   if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { label: a.label, reason: a.reason?.trim() || null, created_at: T }; n.judgment = j; n.history.push(j); }
   if (name === "app_save_criterion") {
     if (a.proposal_id) S.proposal = null;
