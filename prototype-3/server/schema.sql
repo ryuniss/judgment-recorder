@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 -- 노드 판단 이력. 바꿔도 이전 기록은 남는다. 최신 행이 현재 판단.
 CREATE TABLE IF NOT EXISTS node_judgments (
   id TEXT PRIMARY KEY, node_id TEXT NOT NULL, session_id TEXT NOT NULL,
-  label TEXT NOT NULL CHECK(label IN ('선택','보류','제외','아직 모르겠어요')),
+  label TEXT NOT NULL CHECK(label IN ('이걸로 갈게요','더 탐색할래요','아직 모르겠어요','빼요','선택','보류','제외')),
   reason TEXT, author TEXT NOT NULL, created_at TEXT NOT NULL);
 -- 대화 AI가 record_turn으로 넘긴 대화(AI 전달본). 확장 프로그램 원문(raw)과 구분한다.
 CREATE TABLE IF NOT EXISTS relayed_turns (
@@ -53,3 +53,15 @@ CREATE TABLE IF NOT EXISTS rounds (
   parents TEXT NOT NULL DEFAULT '[]', parents_auto INTEGER NOT NULL DEFAULT 0, author TEXT NOT NULL, created_at TEXT NOT NULL, confirmed_at TEXT);
 -- 학생이 만든 묶음(클러스터) 구성원. 묶음 자체는 rounds(kind='cluster'). 한 이미지가 여러 묶음에 들어갈 수 있다.
 CREATE TABLE IF NOT EXISTS cluster_members (cluster_id TEXT NOT NULL, node_id TEXT NOT NULL, added_at TEXT NOT NULL, PRIMARY KEY (cluster_id, node_id));
+
+-- 대화에서 나온 판단(발화 기반). 학생 말 원문은 그대로, 판단 대상·유형은 AI의 분류 제안(source='ai_classified')
+-- target: image(이미지 전체) | element(부분 요소) | criterion(디자인 기준) | direction(탐색 방향) | unclear(특정 어려움)
+-- kind: 유지 | 제외 | 부분 수정 | 기준 변경
+-- 이미지 전체에 대한 판단만 캔버스에 '확인 전' 후보로 뜨고, 학생이 판단을 골라야 node_judgments에 들어간다(confirmed_label은 학생이 고른 것).
+CREATE TABLE IF NOT EXISTS utterances (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, num INTEGER NOT NULL,
+  words TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
+  node_id TEXT, element TEXT, source TEXT NOT NULL DEFAULT 'ai_classified',
+  status TEXT NOT NULL, confirmed_label TEXT, node_judgment_id TEXT,
+  created_at TEXT NOT NULL, resolved_at TEXT
+);

@@ -23,6 +23,16 @@ fs.mkdirSync(path.dirname(DB_PATH), { recursive: true }); // 폴더가 없으면
 const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL");
 db.exec(fs.readFileSync(path.join(DIR, "schema.sql"), "utf8"));
+// 판단 단어를 바꾸면서 node_judgments의 CHECK를 넓힌다(1·2차 단어 기록은 그대로 보존). SQLite는 CHECK를 고칠 수 없어 표를 다시 만든다.
+if (!/빼요/.test(db.prepare("SELECT sql FROM sqlite_master WHERE name='node_judgments'").get()?.sql ?? "빼요")) {
+  db.exec(`BEGIN;
+    ALTER TABLE node_judgments RENAME TO node_judgments_old;
+    CREATE TABLE node_judgments (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      label TEXT NOT NULL CHECK(label IN ('이걸로 갈게요','더 탐색할래요','아직 모르겠어요','빼요','선택','보류','제외')),
+      reason TEXT, author TEXT NOT NULL, created_at TEXT NOT NULL);
+    INSERT INTO node_judgments SELECT id,node_id,session_id,label,reason,author,created_at FROM node_judgments_old;
+    DROP TABLE node_judgments_old; COMMIT;`);
+}
 // 추가 열: 기준 순위(1·2·3), 콘셉트와의 연결(학생 작성)
 for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAULT 1", "ALTER TABLE criteria ADD COLUMN basis TEXT", "ALTER TABLE nodes ADD COLUMN thumb_id TEXT",
   "ALTER TABLE ideas ADD COLUMN kind TEXT NOT NULL DEFAULT 'idea'", "ALTER TABLE ideas ADD COLUMN about TEXT",
@@ -38,7 +48,11 @@ const okCode = (c) => typeof c === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(c) &
 // ---------- 상태 조회 ----------
 // 2차 DBR 원래 Q6 문장. 문장이 정해지면 환경 변수 Q6_TEXT에 그대로 넣는다(비우면 질문 지시 없이 판단만 알린다).
 const Q6_TEXT = (process.env.Q6_TEXT || "").trim();
-const LABELS = ["선택", "보류", "제외", "아직 모르겠어요"];
+// 판단 단어: '다음에 이 이미지로 무엇을 하나'로 나눈다(확정 정도: Goel 1995 / 확신: Christensen & Ball 2017).
+// 1·2차의 선택·보류·제외 기록은 DB에 그대로 두고, 새 기록만 아래 단어를 쓴다.
+const LABELS = ["이걸로 갈게요", "더 탐색할래요", "아직 모르겠어요", "빼요"];
+const TARGETS = ["image", "element", "criterion", "direction", "unclear"];
+const UKINDS = ["유지", "제외", "부분 수정", "기준 변경"];
 const CHANGES = ["구체화", "바뀜", "새 기준 추가", "순위 변경", "아직 구분하기 어려워요"];
 
 function currentSession(code) {
@@ -68,8 +82,9 @@ function state(code, { rawLimit = 12 } = {}) {
   const clusters = db.prepare("SELECT * FROM rounds WHERE session_id=? AND kind='cluster' AND confirmed_at IS NOT 'deleted' ORDER BY created_at").all(sid).map((g) => ({
     id: g.id, num: g.num, name: g.name, label: g.name || `묶음 ${g.num}`, created_at: g.created_at,
     members: db.prepare("SELECT node_id FROM cluster_members WHERE cluster_id=? ORDER BY added_at").all(g.id).map((r) => r.node_id) }));
+  const utterances = db.prepare("SELECT * FROM utterances WHERE session_id=? AND status!='dismissed' ORDER BY num").all(sid);
   const concepts = db.prepare("SELECT text, created_at FROM concepts WHERE session_id=? ORDER BY created_at").all(sid);
-  return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
+  return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
     current_criterion: criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === 1).at(-1) || null,
     current_criteria: [1, 2, 3].map((r) => criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === r).at(-1)).filter((c) => c && c.text),
     proposal: criteria.filter((c) => c.status === "proposed").at(-1) || null,
@@ -96,6 +111,8 @@ function summaryText(s) {
     const rel = i.related.map((r) => s.nodes.find((n) => n.id === r)?.letter).filter(Boolean).join("+");
     lines.push(`${i.label}${rel ? ` (← ${rel})` : i.about === "concept" ? " (콘셉트)" : ""}: ${i.status === "kept" ? `"${i.text_final ?? i.text_relayed}" (학생이 남김)` : `"${i.text_relayed}" (확인 전)`}`);
   }
+  const L = (id) => s.nodes.find((n) => n.id === id)?.letter;
+  for (const u of s.utterances ?? []) lines.push(`대화 판단${u.num}${u.node_id ? ` (${L(u.node_id)}${u.element ? ` · ${u.element}` : ""})` : ""}: "${u.words}" → ${u.target}/${u.kind}${u.status === "proposed" ? " (학생 확인 전)" : u.confirmed_label ? ` (학생이 '${u.confirmed_label}'로 기록)` : ""}`);
   if (s.focus_node_id) lines.push(`지금 이야기 중인 이미지: ${s.nodes.find((n) => n.id === s.focus_node_id)?.letter ?? "-"}`);
   if (s.proposal) lines.push(`확인 전 정리 제안(AI 작성, 아직 기준 아님): ${s.proposal.text}`);
   return lines.join("\n");
@@ -116,7 +133,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v13.html";
+const VIEW_URI = "ui://judgment/canvas-v14.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -130,9 +147,9 @@ function buildViewHtml() {
 const RECORD_TURNS = process.env.RECORD_TURNS === "1"; // 켜면 AI가 매 응답을 다시 보내 출력이 약 2배가 된다
 const RULES = `판단 기록 캔버스 규칙:
 - 대화를 시작하면 먼저 open_canvas(새 주제면 new_exploration=true). 학생이 콘셉트·판단 기준을 적기 전에는 이미지·아이디어를 만들지 않고, 기준 예시도 주지 않는다.
-- 판단(선택·보류·제외·아직 모르겠어요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
+- 판단(이걸로 갈게요·더 탐색할래요·아직 모르겠어요·빼요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
 - 이미지는 알파벳(A, B…)으로 가리킨다. 학생이 이미지 내용을 물으면 view_image로 본다. 이 대화에서 이미 본 이미지는 다시 부르지 않는다.
-- 말로 낸 새 아이디어 → note_idea(학생 말 그대로). "이걸로 갈게"·"아까 A가 나았어" → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
+- 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/기준/방향/불명확). 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
 - 판단 창·기준 창을 연 뒤에는 "창에서 직접 적어 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
 - 대화에서 결론·결정·새로 알게 된 점이 나오면(학생이 말했거나 동의한 것) 스스로 note_summary로 한두 문장 올린다(관련 이미지·콘셉트 연결). 한 응답에 최대 하나, 단순한 질문·답에는 올리지 않는다. 학생에게 확인을 재촉하지 않는다(학생 확인 전엔 학생 판단이 아님).${RECORD_TURNS ? "\n- 매 응답 끝에 record_turn(학생 메시지와 내 답을 그대로) 한 번." : ""}`;
 
@@ -194,6 +211,27 @@ function mcpFor(code) {
     db.prepare("INSERT INTO ideas(id,session_id,num,text_relayed,related,status,created_at,kind) VALUES(?,?,?,?,?,?,?,?)")
       .run(id(), s.id, num, student_words, JSON.stringify(ids), "proposed", now(), "idea");
     return { content: [{ type: "text", text: `캔버스에 '메모${num} · 확인 전'으로 올렸습니다. 학생이 남길지 정할 때까지 아이디어를 평가하거나 발전시키지 마세요.` }] };
+  });
+
+  server.registerTool("note_judgment", {
+    title: "대화 판단 기록",
+    description: "학생이 대화에서 판단을 말했을 때 원문 그대로 기록한다. target: image(이미지 전체, letter 필수) | element(이미지의 특정 요소, letter·element) | criterion(디자인 기준) | direction(탐색 방향) | unclear(대상이 특정되지 않음). kind: 유지 | 제외 | 부분 수정 | 기준 변경. 이미지 전체 판단만 캔버스에 '확인 전'으로 뜨고 학생이 고른다.",
+    inputSchema: { student_words: z.string().max(2000), target: z.enum(TARGETS), kind: z.enum(UKINDS),
+      letter: z.string().max(4).optional(), element: z.string().max(200).optional() },
+  }, async ({ student_words, target, kind, letter, element }) => {
+    const s = currentSession(code);
+    if (!s) return err("탐색이 아직 시작되지 않았습니다.");
+    const n = letter ? findNode(s.id, letter) : null;
+    if ((target === "image" || target === "element") && !n) return err(`캔버스에 ${letter ?? "그 이미지"}가 없습니다. 대상이 불분명하면 target=unclear로 기록하세요.`);
+    const num = (db.prepare("SELECT max(num) m FROM utterances WHERE session_id=?").get(s.id)?.m ?? 0) + 1;
+    const pending = target === "image";
+    db.prepare("INSERT INTO utterances(id,session_id,num,words,target,kind,node_id,element,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(id(), s.id, num, student_words, target, kind, n?.id ?? null, target === "element" ? (element || null) : null, pending ? "proposed" : "recorded", now());
+    if (n) logEvent(code, s.id, "focus", { node_id: n.id });
+    const tail = pending ? `${n.letter}에 '대화 판단 · 확인 전'으로 표시했습니다. 판단은 학생이 캔버스에서 고릅니다. 대신 고르거나 재촉하지 마세요.`
+      : target === "criterion" ? "기준에 관한 말로 기록했습니다. 학생이 기준을 바꾸겠다고 했다면 open_criterion을 부르세요(대신 적지 않기)."
+      : "학생 말 그대로 기록했습니다. 이미지 판단으로 바꾸지 마세요.";
+    return { content: [{ type: "text", text: `대화 판단${num}: ${tail}` }] };
   });
 
   server.registerTool("note_summary", {
@@ -391,14 +429,30 @@ function mcpFor(code) {
 
   registerAppTool(server, "app_set_judgment", {
     description: "학생이 고른 이미지 판단 저장(이력으로 쌓임)",
-    inputSchema: { node_id: z.string(), label: z.enum(LABELS), reason: z.string().max(2000).optional() },
+    inputSchema: { node_id: z.string(), label: z.enum(LABELS), reason: z.string().max(2000).optional(), utterance_id: z.string().optional() },
     _meta: appOnly,
-  }, async ({ node_id, label, reason }) => {
+  }, async ({ node_id, label, reason, utterance_id }) => {
     const s = currentSession(code);
     if (!s || !db.prepare("SELECT 1 FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id)) return err("이미지를 찾지 못했어요.");
+    const jid = id();
     db.prepare("INSERT INTO node_judgments(id,node_id,session_id,label,reason,author,created_at) VALUES(?,?,?,?,?,?,?)")
-      .run(id(), node_id, s.id, label, (reason || "").trim() || null, "student", now());
+      .run(jid, node_id, s.id, label, (reason || "").trim() || null, "student", now());
+    // 대화 판단 후보에 답한 것이면 연결: AI 분류(kind)와 학생이 고른 판단(confirmed_label)을 함께 남긴다
+    // 같은 이미지에 확인 전 후보가 여럿이면 학생의 이 판단 하나로 함께 답한 것으로 본다
+    if (utterance_id) db.prepare("UPDATE utterances SET status='confirmed', confirmed_label=?, node_judgment_id=?, resolved_at=? WHERE session_id=? AND node_id=? AND status='proposed'")
+      .run(label, jid, now(), s.id, node_id);
     return ok("기록했습니다.");
+  });
+
+  registerAppTool(server, "app_dismiss_utterance", {
+    description: "학생이 '이 이미지 판단이 아니에요'라고 대화 판단 후보를 넘김(원문 기록은 남고 이미지 연결만 풀림)",
+    inputSchema: { utterance_id: z.string() },
+    _meta: appOnly,
+  }, async ({ utterance_id }) => {
+    const s = currentSession(code);
+    if (!s) return err("탐색을 찾지 못했어요.");
+    db.prepare("UPDATE utterances SET status='not_image', resolved_at=? WHERE id=? AND session_id=? AND status='proposed'").run(now(), utterance_id, s.id);
+    return ok("ok");
   });
 
   registerAppTool(server, "app_save_criterion", {
@@ -856,7 +910,7 @@ app.get("/admin/export", admin, (_q, res) => {
   const t = (n) => db.prepare(`SELECT * FROM ${n}`).all();
   res.json({ exported_at: now(), participants: t("participants"), sessions: t("sessions"), raw: t("raw"),
     criteria: t("criteria"), concepts: t("concepts"), groups: t("rounds"), cluster_members: t("cluster_members"), nodes: t("nodes"), ideas: t("ideas"), positions: t("positions"), node_judgments: t("node_judgments"), relayed_turns: t("relayed_turns"),
-    events: t("events"), judgments: t("judgments"), review_triggers: t("review_triggers") });
+    utterances: t("utterances"), events: t("events"), judgments: t("judgments"), review_triggers: t("review_triggers") });
 });
 
 if (process.argv.includes("--create-code")) {

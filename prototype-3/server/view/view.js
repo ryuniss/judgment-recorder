@@ -3,7 +3,12 @@
 const root = document.getElementById("root");
 const fileInput = document.getElementById("file");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const LABELS = { "선택": "다음 작업에 쓴다", "보류": "다시 볼 후보로 남긴다", "제외": "쓰지 않는다(연결은 남김)", "아직 모르겠어요": "아직 정하지 못했다" };
+// 판단 단어는 '다음에 이 이미지로 무엇을 하나'로 나눈다
+const LABELS = { "이걸로 갈게요": "이 이미지를 구체화할래요", "더 탐색할래요": "다른 것들과 나란히 두고 더 펼쳐 볼래요", "아직 모르겠어요": "판단할 근거가 아직 없어요", "빼요": "이 방향으로는 더 가지 않아요(연결은 남아요)" };
+const LB_CLASS = { "이걸로 갈게요": "go", "더 탐색할래요": "more", "아직 모르겠어요": "unsure", "빼요": "out", "선택": "go", "보류": "unsure", "제외": "out" }; // 앞 단어는 1·2차 기록
+const isOut = (lb) => lb === "빼요" || lb === "제외";
+const pendingUtt = (nid) => (S.utterances || []).filter((u) => u.node_id === nid && u.status === "proposed");
+const UT = { image: "이미지 전체", element: "부분 요소", criterion: "디자인 기준", direction: "탐색 방향", unclear: "대상 불명확" };
 const CHANGES = ["구체화", "바뀜", "새 기준 추가", "순위 변경", "아직 구분하기 어려워요"];
 const NODE_W = 180, NODE_H = 196, X_H = 96, COL = 250, ROW = 24, PAD = 40;
 
@@ -102,7 +107,7 @@ function layout() {
   };
   const all = L.sort((a, b) => a.created_at.localeCompare(b.created_at));
   all.forEach(d);
-  const size = (n) => { if (n.kind === "group") return gsize(n); const small = n.judgment?.label === "제외"; return { w: small ? 120 : NODE_W, h: n.kind === "idea" ? 112 : small ? X_H : NODE_H }; };
+  const size = (n) => { if (n.kind === "group") return gsize(n); const small = isOut(n.judgment?.label); return { w: small ? 120 : NODE_W, h: n.kind === "idea" ? 112 : small ? X_H : NODE_H }; };
   const cols = Math.max(0, ...all.map((n) => depth[n.id]));
   const colX = [PAD];
   for (let c = 0; c <= cols; c++) colX[c + 1] = colX[c] + Math.max(NODE_W, ...all.filter((n) => depth[n.id] === c).map((n) => size(n).w)) + COLGAP;
@@ -193,7 +198,7 @@ function nodeHtml(nd, p, focus) {
     <span class="nm"><span class="lt">${esc(nd.letter)}</span></span><span class="it">${esc(nd.text)}</span>
     <span class="lb ${nd.status === "kept" ? "" : "none"}">${nd.status === "kept" ? "남김" : "확인 전"}</span></button>`;
   const lb = nd.judgment?.label;
-  const x = lb === "제외";
+  const x = isOut(lb);
   const cl = clusterItems().find((c) => c.id === showCluster);
   const state2 = picking ? (picked.has(nd.id) ? "picked" : "") : cl ? (cl.members.includes(nd.id) ? "hl" : "dim") : "";
   const tags = clustersOf(nd.id);
@@ -201,7 +206,8 @@ function nodeHtml(nd, p, focus) {
     style="left:${p.x}px;top:${p.y}px" aria-label="${esc(tagOf(nd))}, ${esc(lb ?? "판단 전")}">
     ${nd.image_url ? `<img src="${esc(nd.image_url)}" alt="" draggable="false">` : ""}
     <span class="nm"><span class="lt">${esc(nd.letter)}</span>${x ? "" : esc(nd.name ?? "")}</span>
-    <span class="lb ${lb ? esc(lb) : "none"}">${esc(lb ?? "판단 전")}</span>
+    <span class="lb ${lb ? LB_CLASS[lb] ?? "" : "none"}">${esc(lb ?? "판단 전")}</span>
+    ${pendingUtt(nd.id).length ? `<span class="utag">대화 판단 · 확인 전</span>` : ""}
     ${tags.length && !x ? `<span class="ctags">${tags.slice(0, 2).map((c) => `<span>${esc(c.label)}</span>`).join("")}${tags.length > 2 ? `<span>+${tags.length - 2}</span>` : ""}</span>` : ""}</button>`;
 }
 
@@ -213,6 +219,8 @@ function panelHtml(nd) {
     <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:#111;color:#fff;font-size:13px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
       <button class="close" data-act="close" aria-label="닫기">×</button></h2>
     ${judgeCtx && judgeCtx.target === nd.id ? `<p class="note">대화에서${judgeCtx.why ? ` (${esc(judgeCtx.why)})` : ""}${judgeCtx.words ? `: "${esc(judgeCtx.words)}"` : ""} — 판단을 직접 골라 주세요.</p>` : ""}
+    ${pendingUtt(nd.id).map((u) => `<div class="note">대화에서 이렇게 말했어요: "${esc(u.words)}"<br><span class="mut">AI가 '${esc(nd.letter)} 이미지 전체에 대한 ${esc(u.kind)}'로 분류했어요. 맞으면 아래에서 판단을 골라 기록해 주세요.</span>
+      <div><button class="ghost" data-unot="${u.id}">이 이미지 전체에 대한 말이 아니에요</button></div></div>`).join("")}
     ${nd.image_url ? `<img class="big" src="${esc(nd.image_url)}" alt="">` : ""}
     <p class="mut">${grp ? `${esc(grp.letter)} · ` : ""}출처: ${from.length ? from.map((f) => esc(tagOf(f))).join(" + ") : "처음 시작"}${grp?.parents_auto ? " (자동 · 확인 전)" : ""} · ${esc(nd.origin ?? "")}로 올림</p>
     ${nd.source?.host ? `<p class="mut">가져온 곳: ${nd.source.url ? `<a href="${esc(nd.source.url)}" target="_blank" rel="noopener noreferrer">${esc(nd.source.host)}</a>` : esc(nd.source.host)}</p>` : ""}
@@ -224,6 +232,8 @@ function panelHtml(nd) {
       <p class="mut" id="lh" style="margin-top:6px">고르면 뜻이 여기 보여요.</p></div>
     <label class="f">이유 (적지 않아도 기록돼요)<textarea id="reason" rows="3" placeholder="내 말로 짧게"></textarea></label>
     <button class="primary" id="saveJ" disabled>판단 기록</button>
+    ${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").map((u) =>
+      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)} · ${esc(u.kind)}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
       `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:#111">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
@@ -301,7 +311,10 @@ function renderWrap() {
     <div><h2 style="font-size:14px;margin:0 0 8px">판단 기준의 변화 ${crit.some((c) => c.change_type !== "처음") ? `(${crit.filter((c) => c.change_type !== "처음").length}번 바뀜)` : "(처음 그대로)"}</h2>
       <ol class="tl">${crit.map((c) => `<li><span class="tg">${c.rank ?? 1}순위 · ${esc(c.change_type)}</span><span class="mut">${esc(c.created_at.slice(5, 16).replace("T", " "))}</span><p>${esc(c.text)}</p></li>`).join("")}</ol></div>
     <div><h2 style="font-size:14px;margin:0 0 8px">판단 전 ${by(null).length}개 <span class="mut" style="font-weight:400">눌러서 지금 판단하거나, 그대로 두어도 돼요</span></h2>${list(by(null))}</div>
-    ${["선택", "보류", "아직 모르겠어요", "제외"].map((lb) => `<div><h2 style="font-size:14px;margin:0 0 8px">${lb} ${by(lb).length}개</h2>${list(by(lb))}</div>`).join("")}
+    ${Object.keys(LABELS).map((lb) => `<div><h2 style="font-size:14px;margin:0 0 8px">${lb} ${by(lb).length}개</h2>${list(by(lb))}</div>`).join("")}
+    ${["선택", "보류", "제외"].some((lb) => by(lb).length) ? `<p class="mut">이전 단어(선택·보류·제외)로 기록된 이미지: ${["선택", "보류", "제외"].map((lb) => by(lb).map((n) => `${n.letter}(${lb})`).join(" ")).join(" ")}</p>` : ""}
+    ${S.utterances?.length ? `<div><h2 style="font-size:14px;margin:0 0 8px">대화에서 나온 판단 ${S.utterances.length}개</h2><ul class="hist">${S.utterances.map((u) =>
+      `<li>"${esc(u.words)}" · ${esc(UT[u.target] ?? u.target)}${u.node_id ? ` (${esc(nodeById(u.node_id)?.letter ?? "")}${u.element ? ` · ${esc(u.element)}` : ""})` : ""} · ${esc(u.kind)}${u.status === "proposed" ? " · 캔버스 확인 전" : u.confirmed_label ? ` → ${esc(u.confirmed_label)}` : ""}</li>`).join("")}</ul></div>` : ""}
     ${clusterItems().length ? `<div><h2 style="font-size:14px;margin:0 0 8px">내가 만든 묶음 ${clusterItems().length}개</h2>${clusterItems().map((c) => `<p style="margin:4px 0"><b>${esc(c.label)}</b> <span class="mut">${c.members.map((m) => nodeById(m)?.letter).filter(Boolean).join(" ")}</span></p>`).join("")}</div>` : ""}
     <div><h2 style="font-size:14px;margin:0 0 8px">메모·대화 정리 ${kept.length}개 남김${pend.length ? ` · 확인 전 ${pend.length}개` : ""}</h2>
       ${kept.length || pend.length ? groups([...kept, ...pend]) : `<p class="mut">없음</p>`}</div>
@@ -441,10 +454,15 @@ function bind() {
       panel.querySelectorAll("[data-label]").forEach((x) => x.setAttribute("aria-pressed", x === b));
       panel.querySelector("#lh").textContent = `${label}: ${LABELS[label]}`; save.disabled = false;
     }));
+    panel.querySelectorAll("[data-unot]").forEach((b) => (b.onclick = async () => {
+      try { S = await call("app_dismiss_utterance", { utterance_id: b.dataset.unot }); } catch (e) { return toast(e.message); }
+      toast("이미지 판단으로는 남기지 않았어요. 한 말은 기록에 남아요"); render();
+    }));
     save.onclick = async () => {
       save.disabled = true;
       const nd = nodeById(sel), reason = panel.querySelector("#reason").value;
-      try { S = await call("app_set_judgment", { node_id: nd.id, label, reason }); } catch (e) { save.disabled = false; return toast(e.message); }
+      const pu = pendingUtt(nd.id).at(-1);
+      try { S = await call("app_set_judgment", { node_id: nd.id, label, reason, ...(pu ? { utterance_id: pu.id } : {}) }); } catch (e) { save.disabled = false; return toast(e.message); }
       judgeCtx = null;
       const msg = `${tagOf(nd)}: 학생이 '${label}'(으)로 기록. ${reason.trim() ? `학생이 적은 이유: "${reason.trim()}"` : "이유는 적지 않음."}`;
       if (q6) {
@@ -843,6 +861,11 @@ function DEMO() {
     proposal: { id: "p1", text: "광원이 직접 보이지 않을 것", status: "proposed" },
     focus_node_id: "n3",
     positions: {},
+    utterances: [
+      { id: "u1", num: 1, words: "D는 빼자", target: "image", kind: "제외", node_id: "n4", element: null, status: "proposed", created_at: t + "22" },
+      { id: "u2", num: 2, words: "B의 패널 테두리는 별로야", target: "element", kind: "제외", node_id: "n2", element: "패널 테두리", status: "recorded", created_at: t + "23" },
+      { id: "u3", num: 3, words: "앞으로 금속 소재는 쓰지 말자", target: "criterion", kind: "기준 변경", node_id: null, element: null, status: "recorded", created_at: t + "24" },
+    ],
     clusters: [{ id: "c1", num: 1, name: "무게감 있는 것", label: "무게감 있는 것", members: ["n2", "n5"], created_at: t + "21" }],
     groups: [{ id: "g1", num: 1, kind: "round", name: null, label: "1라운드", parents: ["n3"], parents_auto: true, created_at: t + "18", members: ["n4", "n5", "n6"] }],
     ideas: [
@@ -851,10 +874,10 @@ function DEMO() {
       { id: "i2", num: 2, label: "메모2", text_relayed: "갓 안쪽을 천으로 감싸면?", text_final: "갓 안쪽을 천으로 감싸 빛을 한 번 거르기", related: ["n2"], status: "kept", created_at: t + "08" },
     ],
     nodes: [
-      { id: "n1", letter: "A", name: "깊은 갓", parents: [], origin: "버튼", image_url: svgImg("A 깊은 갓", "#3a3a3a", "#9a9a9a"), created_at: t + "05", judgment: { label: "제외", reason: "답답해 보임", created_at: t + "20" }, history: [{ label: "제외", reason: "답답해 보임", created_at: t + "20" }] },
-      { id: "n2", letter: "B", name: "확산 패널", parents: [], origin: "버튼", image_url: svgImg("B 확산 패널", "#555", "#ccc"), created_at: t + "06", judgment: { label: "보류", reason: null, created_at: t + "21" }, history: [{ label: "보류", reason: null, created_at: t + "21" }] },
+      { id: "n1", letter: "A", name: "깊은 갓", parents: [], origin: "버튼", image_url: svgImg("A 깊은 갓", "#3a3a3a", "#9a9a9a"), created_at: t + "05", judgment: { label: "빼요", reason: "답답해 보임", created_at: t + "20" }, history: [{ label: "빼요", reason: "답답해 보임", created_at: t + "20" }] },
+      { id: "n2", letter: "B", name: "확산 패널", parents: [], origin: "버튼", image_url: svgImg("B 확산 패널", "#555", "#ccc"), created_at: t + "06", judgment: { label: "더 탐색할래요", reason: null, created_at: t + "21" }, history: [{ label: "더 탐색할래요", reason: null, created_at: t + "21" }] },
       { id: "n3", letter: "C", name: "벽 반사", parents: ["n1", "n2"], origin: "끌어다 놓기", image_url: svgImg("C 벽 반사", "#222", "#777"), created_at: t + "12", judgment: null, history: [] },
-      ...["D", "E", "F"].map((l, k) => ({ id: "n" + (4 + k), letter: l, name: null, parents: [], group_id: "g1", origin: "한꺼번에", image_url: svgImg(l, "#333", ["#888", "#aaa", "#666"][k]), created_at: t + "18", judgment: k === 1 ? { label: "보류", reason: null, created_at: t + "20" } : null, history: [] })),
+      ...["D", "E", "F"].map((l, k) => ({ id: "n" + (4 + k), letter: l, name: null, parents: [], group_id: "g1", origin: "한꺼번에", image_url: svgImg(l, "#333", ["#888", "#aaa", "#666"][k]), created_at: t + "18", judgment: k === 1 ? { label: "아직 모르겠어요", reason: null, created_at: t + "20" } : null, history: [] })),
     ],
   };
 }
@@ -871,7 +894,9 @@ function demoCall(name, a) {
   }
   if (name === "app_set_node_name") { const n = S.nodes.find((x) => x.id === a.node_id); n.name = a.name.trim() || null; return S; }
   if (name === "app_add_node") { const id = "n" + (S.nodes.length + 1); S.nodes.push({ id, letter: nextLetter(), name: a.name || null, parents: a.group_id ? [] : a.parents, group_id: a.group_id ?? null, origin: a.origin, image_url: a.image, source: a.source ? { ...a.source, host: hostOf(a.source.url || "") } : null, created_at: T, judgment: null, history: [] }); if (a.group_id) S.groups.find((g) => g.id === a.group_id).members.push(id); S.focus_node_id = id; }
-  if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { label: a.label, reason: a.reason?.trim() || null, created_at: T }; n.judgment = j; n.history.push(j); }
+  if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { label: a.label, reason: a.reason?.trim() || null, created_at: T }; n.judgment = j; n.history.push(j);
+    const u = S.utterances?.find((x) => x.id === a.utterance_id); if (u) { u.status = "confirmed"; u.confirmed_label = a.label; } }
+  if (name === "app_dismiss_utterance") { const u = S.utterances.find((x) => x.id === a.utterance_id); u.status = "not_image"; }
   if (name === "app_save_criterion") {
     if (a.proposal_id) S.proposal = null;
     if (!a.dismiss) { const r = a.rank ?? 1; S.criteria.push({ id: "c" + T, rank: r, change_type: a.change_type, status: "confirmed", text: a.text, created_at: T });
