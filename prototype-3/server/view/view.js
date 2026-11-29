@@ -210,7 +210,7 @@ function panelHtml(nd) {
   const grp = groupItems().find((g) => g.members.includes(nd.id));
   const from = (grp ? grp.parents : nd.parents).map((p) => nodeById(p)).filter(Boolean);
   return `<aside class="panel" aria-label="${esc(tagOf(nd))}">
-    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:#111;color:#fff;font-size:13px">${esc(nd.letter)}</span>${esc(nd.name ?? "이름 없음")}
+    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:#111;color:#fff;font-size:13px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
       <button class="close" data-act="close" aria-label="닫기">×</button></h2>
     ${judgeCtx && judgeCtx.target === nd.id ? `<p class="note">대화에서${judgeCtx.why ? ` (${esc(judgeCtx.why)})` : ""}${judgeCtx.words ? `: "${esc(judgeCtx.words)}"` : ""} — 판단을 직접 골라 주세요.</p>` : ""}
     ${nd.image_url ? `<img class="big" src="${esc(nd.image_url)}" alt="">` : ""}
@@ -388,6 +388,19 @@ function bind() {
   root.querySelectorAll("[data-gedit]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); openGroup(groupItems().find((g) => g.id === b.dataset.gedit)); }));
   act("upload", () => pickFile(S.focus_node_id ? [S.focus_node_id] : []));
   act("child", () => pickFile([sel]));
+  act("rename", async () => {
+    const nd = nodeById(sel); if (!nd) return;
+    const scrim = document.createElement("div"); scrim.className = "scrim";
+    scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="이름"><h2>${esc(nd.letter)}의 이름</h2>
+      <label class="f">이 이미지를 뭐라고 부를까요? <span class="mut" style="font-weight:400">· 비워 두면 알파벳으로만 불러요</span><input type="text" id="nm" maxlength="40" value="${esc(nd.name ?? "")}"></label>
+      <div class="row"><button class="primary" id="ok">저장</button><button class="sec" id="cancel">취소</button></div></div>`;
+    document.body.appendChild(scrim); scrim.querySelector("#nm").focus();
+    scrim.querySelector("#cancel").onclick = () => scrim.remove();
+    scrim.querySelector("#ok").onclick = async () => {
+      try { S = await call("app_set_node_name", { node_id: nd.id, name: scrim.querySelector("#nm").value }); } catch (e) { return toast(e.message); }
+      scrim.remove(); render();
+    };
+  });
   act("zin", () => setScale(scale + 0.1));
   act("zout", () => setScale(scale - 0.1));
   act("fit", () => { fit(); call("app_event", { type: "zoom_fit" }).catch(() => {}); });
@@ -607,7 +620,6 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
   scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="이미지 올리기">
     <h2>새 이미지 ${esc(nextLetter())}</h2><img class="prev" src="${data}" alt="">
     ${source?.url ? `<p class="mut">가져온 곳: ${esc(hostOf(source.url))} · 이미지는 이 캔버스에 저장돼요(링크가 사라져도 남아요). 판단은 아직 하지 않은 상태로 올라가요.</p>` : ""}
-    <label class="f">이름 (선택)<input type="text" id="nm" maxlength="40" placeholder="예: 벽 반사"></label>
     <div><p style="font-weight:700;font-size:14px">어디서 이어졌나요? <span class="mut" style="font-weight:400">여러 개 고를 수 있어요</span></p>
       ${auto ? `<p class="mut">${dropOn ? "놓은 이미지" : "마지막으로 이야기한 이미지"}를 미리 골라 두었어요. 맞지 않으면 바꿔 주세요.</p>` : ""}
       <div class="srcs" style="margin-top:8px">${sourceChoices().map((n) => `<button type="button" class="src" data-src="${n.id}" aria-pressed="${chosen.has(n.id)}">
@@ -623,7 +635,7 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
   scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
   scrim.querySelector("#ok").onclick = async (e) => {
     e.target.disabled = true;
-    try { S = await call("app_add_node", { image: data, thumb, name: scrim.querySelector("#nm").value, parents: [...chosen], origin, ...(source ? { source } : {}) }); }
+    try { S = await call("app_add_node", { image: data, thumb, parents: [...chosen], origin, ...(source ? { source } : {}) }); }
     catch (err) { e.target.disabled = false; return toast(err.message); }
     scrim.remove();
     const nd = S.nodes.at(-1); sel = nd.id;
@@ -857,6 +869,7 @@ function demoCall(name, a) {
     g.fillStyle = "#2a6"; g.fillRect(0, 0, 320, 240); g.fillStyle = "#fff"; g.font = "24px sans-serif"; g.fillText("웹 이미지", 100, 128);
     return { data: c.toDataURL("image/png"), mime: "image/png", final_url: a.url };
   }
+  if (name === "app_set_node_name") { const n = S.nodes.find((x) => x.id === a.node_id); n.name = a.name.trim() || null; return S; }
   if (name === "app_add_node") { const id = "n" + (S.nodes.length + 1); S.nodes.push({ id, letter: nextLetter(), name: a.name || null, parents: a.group_id ? [] : a.parents, group_id: a.group_id ?? null, origin: a.origin, image_url: a.image, source: a.source ? { ...a.source, host: hostOf(a.source.url || "") } : null, created_at: T, judgment: null, history: [] }); if (a.group_id) S.groups.find((g) => g.id === a.group_id).members.push(id); S.focus_node_id = id; }
   if (name === "app_set_judgment") { const n = nodeById(a.node_id), j = { label: a.label, reason: a.reason?.trim() || null, created_at: T }; n.judgment = j; n.history.push(j); }
   if (name === "app_save_criterion") {

@@ -116,7 +116,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v12.html";
+const VIEW_URI = "ui://judgment/canvas-v13.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -372,6 +372,21 @@ function mcpFor(code) {
         okUrl(source?.url), okUrl(source?.page), host, source?.via ?? null);
     logEvent(code, s.id, "focus", { node_id: nid });
     return ok(`${letterFor(count)}를 올렸습니다.`);
+  });
+
+  // 이미지 이름: 올릴 때 묻지 않고, 학생이 원할 때 패널에서 붙인다(언제 붙였는지·어떻게 바꿨는지 events에 남김)
+  registerAppTool(server, "app_set_node_name", {
+    description: "학생이 이미지 이름을 붙이거나 고침",
+    inputSchema: { node_id: z.string(), name: z.string().max(40) },
+    _meta: appOnly,
+  }, async ({ node_id, name }) => {
+    const s = currentSession(code);
+    const n = s && db.prepare("SELECT id,name FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id);
+    if (!n) return err("이미지를 찾지 못했어요.");
+    const v = name.trim() || null;
+    db.prepare("UPDATE nodes SET name=? WHERE id=?").run(v, node_id);
+    logEvent(code, s.id, "node_rename", { node_id, before: n.name ?? null, after: v });
+    return ok("ok");
   });
 
   registerAppTool(server, "app_set_judgment", {
