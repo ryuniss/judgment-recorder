@@ -43,7 +43,8 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   // 입력 취소와 판단 변화를 구분: entry='undone'(되돌리기) | 'input_correction'(같은 이미지를 10초 안에 다시 누름) | NULL(판단)
   // 분석에서 판단 변화는 entry IS NULL인 기록만 센다. 지우지 않고 남겨 두어 실수 입력도 따로 볼 수 있다.
   "ALTER TABLE node_judgments ADD COLUMN entry TEXT", "ALTER TABLE node_judgments ADD COLUMN entry_at TEXT",
-  "ALTER TABLE utterances ADD COLUMN node_ids TEXT", // 비교·중복 판단이 가리키는 이미지들
+  "ALTER TABLE utterances ADD COLUMN node_ids TEXT",
+  "ALTER TABLE sessions ADD COLUMN cohort TEXT", // 비교·중복 판단이 가리키는 이미지들
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
@@ -141,6 +142,8 @@ function fetchQuota(code) {
   if (arr.length >= 20) return false;
   arr.push(t); fetchHits.set(code, arr); return true;
 }
+// 지금 기수: 연구자가 /admin/cohort로 바꾼다(기본값은 환경 변수 COHORT 또는 "기본")
+const currentCohort = () => db.prepare("SELECT value FROM settings WHERE key='current_cohort'").get()?.value || process.env.COHORT || "기본";
 const logEvent = (code, sid, type, payload) =>
   db.prepare("INSERT INTO events(id,code,session_id,type,payload,created_at) VALUES(?,?,?,?,?,?)").run(id(), code, sid ?? null, type, JSON.stringify(payload ?? {}), now());
 
@@ -395,7 +398,7 @@ function mcpFor(code) {
     const first = criteria.find((c) => c.rank === 1 && c.text.trim());
     if (!intent.trim() || !first) return err("디자인 콘셉트와 1순위 기준을 적어 주세요.");
     const sid = id(), t = now();
-    db.prepare("INSERT INTO sessions(id,code,intent,created_at) VALUES(?,?,?,?)").run(sid, code, intent.trim(), t);
+    db.prepare("INSERT INTO sessions(id,code,intent,created_at,cohort) VALUES(?,?,?,?,?)").run(sid, code, intent.trim(), t, currentCohort());
     for (const c of criteria.filter((c) => c.text.trim()))
       db.prepare("INSERT INTO criteria(id,session_id,text,change_type,prev_id,status,author,created_at,rank,basis) VALUES(?,?,?,?,?,?,?,?,?,?)")
         .run(id(), sid, c.text.trim(), "처음", null, "confirmed", "student", t, c.rank, (c.basis || "").trim() || null);
@@ -967,6 +970,61 @@ app.get("/admin/export", admin, (_q, res) => {
   res.json({ exported_at: now(), participants: t("participants"), sessions: t("sessions"), raw: t("raw"),
     criteria: t("criteria"), concepts: t("concepts"), groups: t("rounds"), cluster_members: t("cluster_members"), nodes: t("nodes"), ideas: t("ideas"), positions: t("positions"), node_judgments: t("node_judgments"), relayed_turns: t("relayed_turns"),
     utterances: t("utterances"), events: t("events"), judgments: t("judgments"), review_triggers: t("review_triggers") });
+});
+
+// ----- 기수별 관리: 목록 → 지금 기수 바꾸기 → 내려받기(이미지 목록 포함) → 내려받은 기록이 있을 때만 지우기 -----
+app.get("/admin/cohorts", admin, (_q, res) => res.json({ current: currentCohort(),
+  cohorts: db.prepare("SELECT coalesce(cohort,'기본') cohort, count(*) sessions, count(DISTINCT code) participants, min(created_at) first, max(created_at) last FROM sessions GROUP BY 1").all(),
+  exports: db.prepare("SELECT * FROM exports ORDER BY created_at DESC LIMIT 20").all(), purges: db.prepare("SELECT * FROM purges ORDER BY created_at DESC").all() }));
+app.post("/admin/cohort", admin, (req, res) => {
+  const name = String(req.body?.name || "").trim();
+  if (!name || name.length > 40) return res.status(400).json({ error: "name(1~40자)이 필요해요" });
+  db.prepare("INSERT INTO settings(key,value) VALUES('current_cohort',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(name);
+  res.json({ current: name });
+});
+const cohortSessions = (cohort) => db.prepare("SELECT * FROM sessions WHERE coalesce(cohort,'기본')=?").all(cohort);
+app.get("/admin/export-cohort", admin, (req, res) => {
+  const cohort = String(req.query.cohort || ""); const ss = cohortSessions(cohort);
+  if (!ss.length) return res.status(404).json({ error: "그 기수의 탐색이 없어요" });
+  const sids = ss.map((x) => x.id), codes = [...new Set(ss.map((x) => x.code))];
+  const ph = (a) => a.map(() => "?").join(","), bySid = (t) => db.prepare(`SELECT * FROM ${t} WHERE session_id IN (${ph(sids)})`).all(...sids);
+  const nodes = bySid("nodes"), rounds = bySid("rounds");
+  const imageIds = [...new Set(nodes.flatMap((n) => [n.image_id, n.thumb_id]).filter(Boolean))];
+  const out = { cohort, exported_at: now(), sessions: ss, participants: db.prepare(`SELECT * FROM participants WHERE code IN (${ph(codes)})`).all(...codes),
+    identities: db.prepare(`SELECT provider,email,name,code,created_at FROM identities WHERE code IN (${ph(codes)})`).all(...codes),
+    criteria: bySid("criteria"), concepts: bySid("concepts"), rounds, nodes, node_judgments: bySid("node_judgments"), ideas: bySid("ideas"), positions: bySid("positions"),
+    utterances: bySid("utterances"), events: bySid("events"), relayed_turns: bySid("relayed_turns"), judgments: bySid("judgments"), review_triggers: bySid("review_triggers"),
+    cluster_members: rounds.length ? db.prepare(`SELECT * FROM cluster_members WHERE cluster_id IN (${ph(rounds.map((r) => r.id))})`).all(...rounds.map((r) => r.id)) : [],
+    images: imageIds.map((i) => ({ id: i, url: `${PUBLIC_URL}/img/${i}` })) };
+  const eid = id();
+  db.prepare("INSERT INTO exports(id,cohort,sessions,nodes,images,created_at) VALUES(?,?,?,?,?,?)").run(eid, cohort, ss.length, nodes.length, imageIds.length, now());
+  res.json({ export_id: eid, ...out });
+});
+// 지우기: 같은 기수를 7일 안에 내려받은 기록(export_id)이 있고, 그 뒤로 탐색 수가 늘지 않았을 때만. 되돌릴 수 없다.
+app.post("/admin/purge-cohort", admin, (req, res) => {
+  const cohort = String(req.body?.cohort || ""), eid = String(req.body?.export_id || "");
+  if (cohort === currentCohort()) return res.status(400).json({ error: "지금 기수는 지울 수 없어요. 먼저 /admin/cohort로 새 기수를 정해 주세요." });
+  const ex = db.prepare("SELECT * FROM exports WHERE id=? AND cohort=?").get(eid, cohort);
+  if (!ex) return res.status(400).json({ error: "이 기수를 내려받은 기록(export_id)이 없어요" });
+  if (Date.now() - Date.parse(ex.created_at) > 7 * 864e5) return res.status(400).json({ error: "내려받은 지 7일이 지났어요. 다시 내려받아 주세요." });
+  const ss = cohortSessions(cohort);
+  if (ss.length !== ex.sessions) return res.status(409).json({ error: "내려받은 뒤 이 기수의 탐색 수가 바뀌었어요. 다시 내려받아 주세요." });
+  const sids = ss.map((x) => x.id), ph = sids.map(() => "?").join(","), counts = {};
+  const nodes = db.prepare(`SELECT image_id, thumb_id FROM nodes WHERE session_id IN (${ph})`).all(...sids);
+  const imgs = [...new Set(nodes.flatMap((n) => [n.image_id, n.thumb_id]).filter(Boolean))];
+  db.exec("BEGIN");
+  try {
+    const rids = db.prepare(`SELECT id FROM rounds WHERE session_id IN (${ph})`).all(...sids).map((r) => r.id);
+    if (rids.length) counts.cluster_members = db.prepare(`DELETE FROM cluster_members WHERE cluster_id IN (${rids.map(() => "?").join(",")})`).run(...rids).changes;
+    for (const t of ["criteria", "concepts", "rounds", "nodes", "node_judgments", "ideas", "positions", "utterances", "events", "relayed_turns", "judgments", "review_triggers"])
+      counts[t] = db.prepare(`DELETE FROM ${t} WHERE session_id IN (${ph})`).run(...sids).changes;
+    for (const i of imgs) counts.images = (counts.images || 0) + db.prepare("DELETE FROM images WHERE id=?").run(i).changes;
+    counts.sessions = db.prepare(`DELETE FROM sessions WHERE id IN (${ph})`).run(...sids).changes;
+    db.prepare("INSERT INTO purges(id,cohort,export_id,counts,created_at) VALUES(?,?,?,?,?)").run(id(), cohort, eid, JSON.stringify(counts), now());
+    db.exec("COMMIT");
+  } catch (e) { db.exec("ROLLBACK"); return res.status(500).json({ error: String(e.message) }); }
+  try { db.exec("VACUUM"); } catch { /* 공간 정리는 실패해도 삭제는 끝남 */ }
+  res.json({ purged: cohort, counts });
 });
 
 if (process.argv.includes("--create-code")) {

@@ -65,3 +65,8 @@ CREATE TABLE IF NOT EXISTS utterances (
   status TEXT NOT NULL, confirmed_label TEXT, node_judgment_id TEXT,
   created_at TEXT NOT NULL, resolved_at TEXT
 );
+
+-- 기수(코호트): 탐색(session)을 만들 때 그때의 기수가 붙는다. 기수 단위로 내려받고, 내려받은 뒤에만 서버에서 지울 수 있다.
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, cohort TEXT NOT NULL, sessions INTEGER NOT NULL, nodes INTEGER NOT NULL, images INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS purges (id TEXT PRIMARY KEY, cohort TEXT NOT NULL, export_id TEXT NOT NULL, counts TEXT NOT NULL, created_at TEXT NOT NULL);

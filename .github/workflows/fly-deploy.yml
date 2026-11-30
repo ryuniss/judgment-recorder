@@ -1,0 +1,26 @@
+# prototype-3 브랜치에 push하면 Fly.io에 자동 배포한다(Render 자동 배포를 대신).
+# 저장소 Settings → Secrets → Actions에 FLY_API_TOKEN(배포 전용 토큰)을 넣어야 동작한다.
+name: Fly deploy (prototype-3)
+on:
+  push:
+    branches: [prototype-3]
+    paths: ["prototype-3/server/**", ".github/workflows/fly-deploy.yml"]
+  workflow_dispatch:
+concurrency: fly-deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 토큰이 없으면 건너뜀(Fly.io로 옮기기 전)
+        id: guard
+        env: { T: "${{ secrets.FLY_API_TOKEN }}" }
+        run: if [ -n "$T" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "FLY_API_TOKEN 없음 - 배포 건너뜀"; fi
+      - if: steps.guard.outputs.go == '1'
+        uses: actions/checkout@v4
+      - if: steps.guard.outputs.go == '1'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - if: steps.guard.outputs.go == '1'
+        run: flyctl deploy --remote-only
+        working-directory: prototype-3/server
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
