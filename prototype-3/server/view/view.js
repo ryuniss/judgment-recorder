@@ -25,7 +25,7 @@ let broken = false;
 function markBroken(detail) {
   if (broken) return; broken = true;
   const d = document.createElement("div"); d.className = "broken"; d.setAttribute("role", "alert");
-  d.innerHTML = `<b>이 캔버스는 저장할 수 없는 상태예요.</b> 지금까지 저장된 기록은 그대로 있어요. ${esc(RESTART)}`;
+  d.innerHTML = `<b>이 캔버스는 지금 서버에 저장할 수 없어요.</b> ${esc(RESTART)}`;
   document.body.prepend(d);
   tellModel(`[판단 기록 캔버스 오류] 화면이 서버에 저장하지 못했습니다(${detail}). 이것은 연결·버전 문제이며 학생이 입력을 잘못한 것이 아닙니다. 원인을 추측하지 말고 학생에게 "${RESTART}"라고만 안내하세요.`);
 }
@@ -152,6 +152,14 @@ function groupHtml(g, p) {
 
 // ---------- 화면 ----------
 function render() {
+  const pane = root.querySelector(".panel"), keep = pane && pane.dataset.for === String(sel) ? pane.scrollTop : null;
+  const winY = window.scrollY;
+  renderInner();
+  const np = root.querySelector(".panel");
+  if (np) { np.dataset.for = String(sel); if (keep != null) np.scrollTop = keep; }
+  if (keep != null) window.scrollTo(0, winY);
+}
+function renderInner() {
   if (!S?.session || mode === "start") return renderStart();
   if (mode === "wrap") return renderWrap();
   const { pos, W, H, layoutItems } = layout();
@@ -167,7 +175,7 @@ function render() {
       <button class="ghost" data-act="new">새 탐색 시작</button>
       ${avail.includes("fullscreen") && hostMode !== "fullscreen" ? `<button class="sec" data-act="full">크게 보기</button>` : ""}</div>
     ${showMore ? `<div class="more">${curCrit().filter((c) => (c.rank ?? 1) > 1).map((c) => `<p><span class="k">${c.rank}순위</span> ${esc(c.text)}</p>`).join("")}</div>` : ""}
-    ${prop ? `<div class="prop"><span class="tag">정리 제안 · 확인 전</span><span class="t">${esc(prop.text)}</span>
+    ${prop ? `<div class="prop"><span class="tag">${prop.rank ?? 1}순위 정리 제안 · 확인 전${(S.proposals?.length ?? 1) > 1 ? ` (1/${S.proposals.length})` : ""}</span><span class="t">${esc(prop.text)}</span>
       <button class="sec" data-act="prop-ok">확인하고 기록</button><button class="ghost" data-act="prop-no">넘기기</button></div>` : ""}
     <div class="tools"><span class="cnt">이미지 ${n}개${nm ? ` · 메모·정리 ${nm}개` : ""}</span>
       <span class="hint">AI로 만든 결과는 버튼으로 올리거나, 웹 페이지에서 바로 끌어다 놓거나, 복사해서 ⌘V로 붙여 넣어요</span>
@@ -253,6 +261,7 @@ function judgeBlock(nd) {
       ${said ? `<p class="mut">대화에서 한 말: "${esc(said.words)}"</p>` : ""}
       ${crit.length ? `<p class="mut" style="margin:6px 0 4px">어떤 기준으로 봤나요? <span>· 선택</span></p><div class="chips">${crit.map((c) => `<button type="button" class="chip" data-cref="${c.rank ?? 1}" aria-pressed="${j.criterion_ref === String(c.rank ?? 1)}" title="${esc(c.text)}">${c.rank ?? 1}순위 · ${esc(c.text.length > 14 ? c.text.slice(0, 14) + "…" : c.text)}</button>`).join("")}<button type="button" class="chip" data-cref="none" aria-pressed="${j.criterion_ref === "none"}">기준에 없는 이유</button></div>` : ""}
       <label class="f" style="margin-top:8px"><span class="mut" style="font-weight:400">이유 · 선택${said ? " (대화에서 이미 말했다면 안 적어도 돼요)" : ""}</span><textarea id="reason" rows="2" placeholder="내 말로 짧게">${esc(j.reason ?? "")}</textarea></label>
+      <p class="mut" id="rsave" aria-live="polite" style="font-size:11px;margin-top:2px">${j.reason ? "저장됨" : "적으면 자동으로 저장돼요"}</p>
     </div>` : ""}</div>`;
 }
 
@@ -487,17 +496,25 @@ function bind() {
         await tellModel(`${summary()}\n학생이 ${nd.letter}의 '${label}' 기록을 되돌렸습니다.`); render();
       });
     }));
+    const rs = panel.querySelector("#reason"), rst = panel.querySelector("#rsave");
+    let saved = rs?.value ?? "", timer = null;
+    const saveReason = async (tell) => {
+      clearTimeout(timer); if (!rs || rs.value === saved) return;
+      const v = rs.value; if (rst) rst.textContent = "저장 중…";
+      try { S = await call("app_update_judgment", { judgment_id: jid(), reason: v }); saved = v; if (rst) rst.textContent = "저장됨"; }
+      catch (e) { if (rst) rst.textContent = "저장 안 됨"; return toast(e.message); }
+      if (tell) { const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${v.trim()}"`); }
+    };
+    if (rs) {
+      rs.oninput = () => { if (rst) rst.textContent = "입력 중…"; clearTimeout(timer); timer = setTimeout(() => saveReason(false), 900); };
+      rs.onchange = () => saveReason(true);
+    }
     panel.querySelectorAll("[data-cref]").forEach((b) => (b.onclick = async () => {
+      await saveReason(true); // 이유를 먼저 저장해야 다시 그릴 때 사라지지 않는다
       const v = b.getAttribute("aria-pressed") === "true" ? "" : b.dataset.cref;
       try { S = await call("app_update_judgment", { judgment_id: jid(), criterion_ref: v }); } catch (e) { return toast(e.message); }
       render();
     }));
-    const rs = panel.querySelector("#reason");
-    if (rs) rs.onchange = async () => {
-      try { S = await call("app_update_judgment", { judgment_id: jid(), reason: rs.value }); } catch (e) { return toast(e.message); }
-      const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${rs.value.trim()}"`);
-      toast("이유를 남겼어요"); render();
-    };
   }
   bindDrop();
   const vp = root.querySelector("#vp");
@@ -671,8 +688,12 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
   document.body.appendChild(scrim); // root 밖에 붙여야 화면을 다시 그려도 창이 닫히지 않는다
   const hint = () => (scrim.querySelector("#srcHint").textContent = chosen.size ? `출처: ${[...chosen].map((c) => nodeById(c).letter).join(" + ")}` : "아무것도 고르지 않으면 처음 시작(새 갈래)으로 올라가요.");
   hint();
+  let touched = !auto;
   scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => {
-    const k = b.dataset.src; chosen.has(k) ? chosen.delete(k) : chosen.add(k); b.setAttribute("aria-pressed", chosen.has(k)); hint();
+    const k = b.dataset.src;
+    if (!touched) { touched = true; if (!chosen.has(k)) { chosen.clear(); chosen.add(k); } } // 미리 고른 것: 다른 것을 누르면 바꾸고, 같은 것을 누르면 확인
+    else chosen.has(k) ? chosen.delete(k) : chosen.add(k);
+    scrim.querySelectorAll("[data-src]").forEach((x) => x.setAttribute("aria-pressed", chosen.has(x.dataset.src))); hint();
   }));
   scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
   scrim.querySelector("#ok").onclick = async (e) => {
@@ -724,7 +745,12 @@ async function openBatch(files, preset, origin, dropOn = false) {
       if (!it.on && list.filter((x) => x.on).length >= BATCH_MAX) return toast(`한 번에 ${BATCH_MAX}장까지예요.`);
       it.on = !it.on; draw();
     }));
-    scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => { const id = b.dataset.src; touched = true; chosen.has(id) ? chosen.delete(id) : chosen.add(id); draw(); }));
+    scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => {
+      const id = b.dataset.src;
+      if (!touched && chosen.size) { if (!chosen.has(id)) { chosen.clear(); chosen.add(id); } } // 미리 고른 것: 바꾸기 또는 확인
+      else chosen.has(id) ? chosen.delete(id) : chosen.add(id);
+      touched = true; draw();
+    }));
     scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
     scrim.querySelector("#ok").onclick = () => upload(list.filter((x) => x.on));
   };
@@ -783,9 +809,9 @@ function openGroup(g) {
 const nextLetter = () => { let n = S.nodes.length, s = ""; n += 1; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
 
 // ---------- 기준 ----------
-function openCriterion(proposal, words, fromCluster) {
-  // fromCluster: 학생이 '이 이름을 기준으로' 누른 묶음 이름. 비어 있는 다음 순위를 미리 고른다.
-  let change = null, rank = proposal?.rank ?? (fromCluster != null ? ([1, 2, 3].find((r) => !curCrit().some((c) => (c.rank ?? 1) === r)) ?? 3) : 1);
+function openCriterion(proposal, words, fromCluster, saidRank) {
+  // fromCluster: 학생이 '이 이름을 기준으로' 누른 묶음 이름. 비어 있는 다음 순위를 미리 고른다. saidRank: 학생이 말한 순위(U5)
+  let change = null, rank = proposal?.rank ?? saidRank ?? (fromCluster != null ? ([1, 2, 3].find((r) => !curCrit().some((c) => (c.rank ?? 1) === r)) ?? 3) : 1);
   const textFor = (r) => proposal?.text ?? (fromCluster != null ? fromCluster : curCrit().find((c) => (c.rank ?? 1) === r)?.text ?? "");
   const scrim = document.createElement("div"); scrim.className = "scrim";
   scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="기준 변화 기록">
@@ -857,9 +883,11 @@ if (demo) {
     // AI 쪽 결과에는 모드만 담고(사용량 절약), 전체 상태는 화면이 따로 받아 온다
     try { S = await call("app_get_state"); } catch { return; }
     mode = sc.mode === "start" ? "start" : sc.mode === "wrap" ? "wrap" : "canvas";
+    // 새로고침하면 호스트가 처음 결과(시작 화면)를 다시 보낸다. 그 뒤에 이미 시작한 탐색이 있으면 캔버스를 연다(U1).
+    if (mode === "start" && S?.session && sc.issued_at && S.session.created_at > sc.issued_at) mode = "canvas";
     if (sc.mode === "judge" && sc.target) { sel = sc.target; judgeCtx = { target: sc.target, why: sc.why, words: sc.student_words }; }
     render();
-    if (sc.mode === "criterion") openCriterion(null, sc.student_words);
+    if (sc.mode === "criterion") openCriterion(null, sc.student_words, undefined, sc.rank);
   };
   app.onhostcontextchanged = (ctx) => { if (ctx?.displayMode) hostMode = ctx.displayMode; if (ctx?.availableDisplayModes) avail = ctx.availableDisplayModes; if (S) render(); };
   app.connect().then(async () => {

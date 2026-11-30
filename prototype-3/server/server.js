@@ -96,7 +96,8 @@ function state(code, { rawLimit = 12 } = {}) {
   return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
     current_criterion: criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === 1).at(-1) || null,
     current_criteria: [1, 2, 3].map((r) => criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === r).at(-1)).filter((c) => c && c.text),
-    proposal: criteria.filter((c) => c.status === "proposed").at(-1) || null,
+    proposal: criteria.filter((c) => c.status === "proposed").at(0) || null, // 오래된 것부터 하나씩 보여 준다
+    proposals: criteria.filter((c) => c.status === "proposed"),
     focus_node_id: focus ? JSON.parse(focus.payload).node_id : null };
 }
 
@@ -123,7 +124,7 @@ function summaryText(s) {
   const L = (id) => s.nodes.find((n) => n.id === id)?.letter;
   for (const u of s.utterances ?? []) lines.push(`대화 판단${u.num}${u.node_id ? ` (${L(u.node_id)}${u.element ? ` · ${u.element}` : ""})` : ""}: "${u.words}" → ${u.target}/${u.kind}${u.status === "proposed" ? " (학생 확인 전)" : u.confirmed_label ? ` (학생이 '${u.confirmed_label}'로 기록)` : ""}`);
   if (s.focus_node_id) lines.push(`지금 이야기 중인 이미지: ${s.nodes.find((n) => n.id === s.focus_node_id)?.letter ?? "-"}`);
-  if (s.proposal) lines.push(`확인 전 정리 제안(AI 작성, 아직 기준 아님): ${s.proposal.text}`);
+  for (const p of s.proposals ?? []) lines.push(`확인 전 정리 제안(AI 작성, 아직 기준 아님, ${p.rank ?? 1}순위): ${p.text}`);
   return lines.join("\n");
 }
 
@@ -142,7 +143,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v16.html";
+const VIEW_URI = "ui://judgment/canvas-v17.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -191,20 +192,21 @@ function mcpFor(code) {
     const text = start
       ? "캔버스 시작 화면을 열었습니다. 학생이 디자인 콘셉트와 판단 기준을 직접 적을 때까지 이미지 생성이나 아이디어 제안을 하지 말고 기다리세요. 기준 예시도 주지 마세요."
       : `캔버스를 열었습니다(지난 탐색을 이어서).\n${summaryText(s)}`;
-    return { content: [{ type: "text", text }], structuredContent: { mode: start ? "start" : "canvas" } };
+    return { content: [{ type: "text", text }], structuredContent: { mode: start ? "start" : "canvas", issued_at: now() } };
   });
 
   registerAppTool(server, "open_criterion", {
     title: "기준 기록 열기",
     description: "학생이 판단 기준을 바꾸겠다고 직접 말했을 때 기준 기록 창을 연다. 새 기준·변화 종류는 학생이 적는다.",
-    inputSchema: { student_words: z.string().max(2000).optional().describe("학생이 기준을 바꾸고 싶다며 한 말, 그대로") },
+    inputSchema: { student_words: z.string().max(2000).optional().describe("학생이 기준을 바꾸고 싶다며 한 말, 그대로"),
+      rank: z.number().int().min(1).max(3).optional().describe("학생이 몇 순위 기준을 말했으면 그 순위") },
     _meta: { ui: { resourceUri: VIEW_URI }, "openai/outputTemplate": VIEW_URI },
-  }, async ({ student_words } = {}) => {
+  }, async ({ student_words, rank } = {}) => {
     const s = state(code);
     logEvent(code, s.session?.id, "open_criterion", { student_words: student_words ?? null });
     if (!s.session) return { content: [{ type: "text", text: "아직 처음 기준이 없어 시작 화면을 열었습니다. 학생이 직접 적을 때까지 기다리세요." }], structuredContent: { mode: "start" } };
     return { content: [{ type: "text", text: "기준 기록 창을 열었습니다. 학생이 변화 종류와 새 기준을 직접 적을 때까지 기준을 대신 정하거나 제안하지 마세요." }],
-      structuredContent: { mode: "criterion", student_words: student_words ?? null } };
+      structuredContent: { mode: "criterion", student_words: student_words ?? null, rank: rank ?? null } };
   });
 
   const findNode = (sid, letter) => db.prepare("SELECT id, letter FROM nodes WHERE session_id=? AND upper(letter)=upper(?)").get(sid, String(letter || "").trim());
@@ -246,7 +248,7 @@ function mcpFor(code) {
 
   server.registerTool("note_summary", {
     title: "대화 정리",
-    description: "대화에서 결론·결정·새로 알게 된 점이 나왔을 때 '정리 · 확인 전'으로 올린다. text는 한두 문장, related는 관련 이미지 알파벳, concept=true면 콘셉트에 관한 정리. 같은 대상에 확인 전 정리가 있으면 그 카드를 고쳐 쓴다.",
+    description: "대화에서 결론·결정·새로 알게 된 점이 나왔을 때 '정리 · 확인 전'으로 올린다. text는 한두 문장, related는 관련 이미지 알파벳, concept=true면 콘셉트에 관한 정리. 같은 이미지·콘셉트에 확인 전 정리가 있으면 그 카드를 고쳐 쓴다(연결이 없으면 새 카드).",
     inputSchema: { text: z.string().max(600), related: z.array(z.string().max(4)).max(8).optional(), concept: z.boolean().optional() },
   }, async ({ text, related = [], concept }) => {
     const s = currentSession(code);
@@ -254,7 +256,8 @@ function mcpFor(code) {
     const ids = related.map((l) => findNode(s.id, l)?.id).filter(Boolean);
     // 같은 대상(이미지 묶음·콘셉트)에 확인 전 정리가 있으면 새로 만들지 않고 고쳐 쓴다(카드가 쌓이지 않게). 이전 문장은 events에 남긴다.
     const key = JSON.stringify([...ids].sort()) + (concept ? "|c" : "");
-    const same = db.prepare("SELECT * FROM ideas WHERE session_id=? AND kind='summary' AND status='proposed' ORDER BY num DESC").all(s.id)
+    // 연결 대상(이미지·콘셉트)이 없는 정리는 서로 다른 내용일 수 있으므로 고쳐 쓰지 않고 새로 만든다(F-SUM)
+    const same = (ids.length || concept) && db.prepare("SELECT * FROM ideas WHERE session_id=? AND kind='summary' AND status='proposed' ORDER BY num DESC").all(s.id)
       .find((r) => JSON.stringify(JSON.parse(r.related || "[]").sort()) + (r.about === "concept" ? "|c" : "") === key);
     if (same) {
       logEvent(code, s.id, "summary_update", { idea_id: same.id, before: same.text_relayed });
@@ -359,7 +362,9 @@ function mcpFor(code) {
   }, async ({ text, basis, rank = 1 }) => {
     const s = currentSession(code);
     if (!s) return err("탐색이 아직 시작되지 않았습니다.");
-    db.prepare("UPDATE criteria SET status='superseded' WHERE session_id=? AND status='proposed'").run(s.id);
+    // 이전 확인 전 제안은 그대로 둔다(학생 확인 없이 대체하지 않음, F-PROP). 같은 순위에 같은 문장이면 새로 만들지 않는다.
+    if (db.prepare("SELECT 1 FROM criteria WHERE session_id=? AND status='proposed' AND rank=? AND text=?").get(s.id, rank, text))
+      return { content: [{ type: "text", text: "같은 정리 제안이 이미 확인 전으로 있습니다." }] };
     const cur = db.prepare("SELECT id FROM criteria WHERE session_id=? AND status='confirmed' AND rank=? ORDER BY created_at DESC LIMIT 1").get(s.id, rank);
     db.prepare("INSERT INTO criteria(id,session_id,text,change_type,prev_id,status,author,created_at,rank) VALUES(?,?,?,?,?,?,?,?,?)")
       .run(id(), s.id, text, "정리 제안", cur?.id ?? null, "proposed", "ai", now(), rank);
@@ -445,6 +450,7 @@ function mcpFor(code) {
     const s = currentSession(code);
     if (!s || !db.prepare("SELECT 1 FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id)) return err("이미지를 찾지 못했어요.");
     const jid = id();
+    logEvent(code, s.id, "focus", { node_id, via: "judgment" }); // 캔버스 판단도 대화 초점을 옮긴다(F-FOCUS)
     // 같은 이미지를 10초 안에 다시 누르면 앞의 것은 판단 변화가 아니라 입력 정정으로 표시한다(운영 정의, QUICK_FIX_MS)
     const prev = db.prepare("SELECT id, created_at FROM node_judgments WHERE node_id=? AND session_id=? AND entry IS NULL ORDER BY created_at DESC LIMIT 1").get(node_id, s.id);
     if (prev && Date.now() - Date.parse(prev.created_at) < QUICK_FIX_MS)
