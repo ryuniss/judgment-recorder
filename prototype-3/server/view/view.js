@@ -8,7 +8,9 @@ const LABELS = { "이걸로 갈게요": "이 이미지를 구체화할래요", "
 const LB_CLASS = { "이걸로 갈게요": "go", "더 탐색할래요": "more", "아직 모르겠어요": "unsure", "빼요": "out", "선택": "go", "보류": "unsure", "제외": "out" }; // 앞 단어는 1·2차 기록
 const isOut = (lb) => lb === "빼요" || lb === "제외";
 const pendingUtt = (nid) => (S.utterances || []).filter((u) => u.node_id === nid && u.status === "proposed");
-const UT = { image: "이미지 전체", element: "부분 요소", criterion: "디자인 기준", direction: "탐색 방향", unclear: "대상 불명확" };
+const UT = { image: "이미지 전체", element: "부분 요소", comparison: "비교", criterion: "디자인 기준", direction: "탐색 방향", unclear: "대상 불명확" };
+const uttOf = (nid) => (S.utterances || []).filter((u) => u.status !== "proposed" && (u.node_id === nid || (u.node_ids || []).includes(nid)));
+const uttTag = (u) => (u.node_ids?.length ? ` (${u.node_ids.map((i) => nodeById(i)?.letter).filter(Boolean).join("·")})` : "");
 const CHANGES = ["구체화", "바뀜", "새 기준 추가", "순위 변경", "아직 구분하기 어려워요"];
 const NODE_W = 180, NODE_H = 196, X_H = 96, COL = 250, ROW = 24, PAD = 40;
 
@@ -243,8 +245,8 @@ function panelHtml(nd) {
     <div class="row"><button class="sec" data-act="talk">대화창에 '${esc(nd.letter)}에 대해 이야기하기' 보내기</button>
       <button class="sec" data-act="child">여기서 이어서 올리기</button></div>
     ${judgeBlock(nd)}
-    ${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${(S.utterances || []).filter((u) => u.node_id === nd.id && u.status !== "proposed").map((u) =>
-      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)} · ${esc(u.kind)}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
+    ${uttOf(nd.id).length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${uttOf(nd.id).map((u) =>
+      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
       `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:#111">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
@@ -340,7 +342,7 @@ function renderWrap() {
     ${Object.keys(LABELS).map((lb) => `<div><h2 style="font-size:14px;margin:0 0 8px">${lb} ${by(lb).length}개</h2>${list(by(lb))}</div>`).join("")}
     ${["선택", "보류", "제외"].some((lb) => by(lb).length) ? `<p class="mut">이전 단어(선택·보류·제외)로 기록된 이미지: ${["선택", "보류", "제외"].map((lb) => by(lb).map((n) => `${n.letter}(${lb})`).join(" ")).join(" ")}</p>` : ""}
     ${S.utterances?.length ? `<div><h2 style="font-size:14px;margin:0 0 8px">대화에서 나온 판단 ${S.utterances.length}개</h2><ul class="hist">${S.utterances.map((u) =>
-      `<li>"${esc(u.words)}" · ${esc(UT[u.target] ?? u.target)}${u.node_id ? ` (${esc(nodeById(u.node_id)?.letter ?? "")}${u.element ? ` · ${esc(u.element)}` : ""})` : ""} · ${esc(u.kind)}${u.status === "proposed" ? " · 캔버스 확인 전" : u.confirmed_label ? ` → ${esc(u.confirmed_label)}` : ""}</li>`).join("")}</ul></div>` : ""}
+      `<li>"${esc(u.words)}" · ${esc(UT[u.target] ?? u.target)}${u.node_id ? ` (${esc(nodeById(u.node_id)?.letter ?? "")}${u.element ? ` · ${esc(u.element)}` : ""})` : esc(uttTag(u))} · ${esc(u.kind)}${u.status === "proposed" ? " · 캔버스 확인 전" : u.confirmed_label ? ` → ${esc(u.confirmed_label)}` : ""}</li>`).join("")}</ul></div>` : ""}
     ${clusterItems().length ? `<div><h2 style="font-size:14px;margin:0 0 8px">내가 만든 묶음 ${clusterItems().length}개</h2>${clusterItems().map((c) => `<p style="margin:4px 0"><b>${esc(c.label)}</b> <span class="mut">${c.members.map((m) => nodeById(m)?.letter).filter(Boolean).join(" ")}</span></p>`).join("")}</div>` : ""}
     <div><h2 style="font-size:14px;margin:0 0 8px">메모·대화 정리 ${kept.length}개 남김${pend.length ? ` · 확인 전 ${pend.length}개` : ""}</h2>
       ${kept.length || pend.length ? groups([...kept, ...pend]) : `<p class="mut">없음</p>`}</div>

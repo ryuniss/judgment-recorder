@@ -43,6 +43,7 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   // 입력 취소와 판단 변화를 구분: entry='undone'(되돌리기) | 'input_correction'(같은 이미지를 10초 안에 다시 누름) | NULL(판단)
   // 분석에서 판단 변화는 entry IS NULL인 기록만 센다. 지우지 않고 남겨 두어 실수 입력도 따로 볼 수 있다.
   "ALTER TABLE node_judgments ADD COLUMN entry TEXT", "ALTER TABLE node_judgments ADD COLUMN entry_at TEXT",
+  "ALTER TABLE utterances ADD COLUMN node_ids TEXT", // 비교·중복 판단이 가리키는 이미지들
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
@@ -60,8 +61,9 @@ const QUICK_FIX_MS = 10_000;
 const LABELS = ["이걸로 갈게요", "더 탐색할래요", "아직 모르겠어요", "빼요"];
 // 배포 전에 열린 캔버스(이전 화면)가 보내는 1·2차 단어도 저장은 되게 받는다. 단어는 바꾸지 않고 그대로 남긴다(분석에서 구분).
 const LEGACY_LABELS = ["선택", "보류", "제외"];
-const TARGETS = ["image", "element", "criterion", "direction", "unclear"];
-const UKINDS = ["유지", "제외", "부분 수정", "기준 변경"];
+const TARGETS = ["image", "element", "comparison", "criterion", "direction", "unclear"];
+// 보류(지금은 판단하지 않음·이번엔 안 가져감), 나중에 참고(지금은 안 쓰지만 남겨 둠): 시간이 들어간 판단을 제외·유지로 바꾸지 않기 위해(F-002 보고서 3)
+const UKINDS = ["유지", "제외", "보류", "나중에 참고", "부분 수정", "기준 변경"];
 const CHANGES = ["구체화", "바뀜", "새 기준 추가", "순위 변경", "아직 구분하기 어려워요"];
 
 function currentSession(code) {
@@ -91,7 +93,8 @@ function state(code, { rawLimit = 12 } = {}) {
   const clusters = db.prepare("SELECT * FROM rounds WHERE session_id=? AND kind='cluster' AND confirmed_at IS NOT 'deleted' ORDER BY created_at").all(sid).map((g) => ({
     id: g.id, num: g.num, name: g.name, label: g.name || `묶음 ${g.num}`, created_at: g.created_at,
     members: db.prepare("SELECT node_id FROM cluster_members WHERE cluster_id=? ORDER BY added_at").all(g.id).map((r) => r.node_id) }));
-  const utterances = db.prepare("SELECT * FROM utterances WHERE session_id=? AND status!='dismissed' ORDER BY num").all(sid);
+  const utterances = db.prepare("SELECT * FROM utterances WHERE session_id=? AND status!='dismissed' ORDER BY num").all(sid)
+    .map((u) => ({ ...u, node_ids: JSON.parse(u.node_ids || "[]") }));
   const concepts = db.prepare("SELECT text, created_at FROM concepts WHERE session_id=? ORDER BY created_at").all(sid);
   return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
     current_criterion: criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === 1).at(-1) || null,
@@ -122,7 +125,7 @@ function summaryText(s) {
     lines.push(`${i.label}${rel ? ` (← ${rel})` : i.about === "concept" ? " (콘셉트)" : ""}: ${i.status === "kept" ? `"${i.text_final ?? i.text_relayed}" (학생이 남김)` : `"${i.text_relayed}" (확인 전)`}`);
   }
   const L = (id) => s.nodes.find((n) => n.id === id)?.letter;
-  for (const u of s.utterances ?? []) lines.push(`대화 판단${u.num}${u.node_id ? ` (${L(u.node_id)}${u.element ? ` · ${u.element}` : ""})` : ""}: "${u.words}" → ${u.target}/${u.kind}${u.status === "proposed" ? " (학생 확인 전)" : u.confirmed_label ? ` (학생이 '${u.confirmed_label}'로 기록)` : ""}`);
+  for (const u of s.utterances ?? []) lines.push(`대화 판단${u.num}${u.node_id ? ` (${L(u.node_id)}${u.element ? ` · ${u.element}` : ""})` : u.node_ids?.length ? ` (${u.node_ids.map(L).join("·")})` : ""}: "${u.words}" → ${u.target}/${u.kind}${u.status === "proposed" ? " (학생 확인 전)" : u.confirmed_label ? ` (학생이 '${u.confirmed_label}'로 기록)` : ""}`);
   if (s.focus_node_id) lines.push(`지금 이야기 중인 이미지: ${s.nodes.find((n) => n.id === s.focus_node_id)?.letter ?? "-"}`);
   for (const p of s.proposals ?? []) lines.push(`확인 전 정리 제안(AI 작성, 아직 기준 아님, ${p.rank ?? 1}순위): ${p.text}`);
   return lines.join("\n");
@@ -143,7 +146,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v17.html";
+const VIEW_URI = "ui://judgment/canvas-v18.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -159,7 +162,7 @@ const RULES = `판단 기록 캔버스 규칙:
 - 대화를 시작하면 먼저 open_canvas(새 주제면 new_exploration=true). 학생이 콘셉트·판단 기준을 적기 전에는 이미지·아이디어를 만들지 않고, 기준 예시도 주지 않는다.
 - 판단(이걸로 갈게요·더 탐색할래요·아직 모르겠어요·빼요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
 - 이미지는 알파벳(A, B…)으로 가리킨다. 학생이 이미지 내용을 물으면 view_image로 본다. 이 대화에서 이미 본 이미지는 다시 부르지 않는다.
-- 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/기준/방향/불명확). 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
+- 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 미루거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/비교/기준/방향/불명확). "이번엔 안 가져갈래요"는 보류, "나중에 참고"는 나중에 참고로 둔다. 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
 - 한 발화를 note_judgment와 note_summary에 겹쳐 올리지 않는다. 학생에게 판단 이유를 다시 묻지 않는다.
 - 판단 창·기준 창을 연 뒤에는 "창에서 직접 골라 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
 - 대화에서 결론·결정·새로 알게 된 점이 나오면(학생이 말했거나 동의한 것) 스스로 note_summary로 한두 문장 올린다(관련 이미지·콘셉트 연결). 한 응답에 최대 하나, 단순한 질문·답에는 올리지 않는다. 학생에게 확인을 재촉하지 않는다(학생 확인 전엔 학생 판단이 아님).${RECORD_TURNS ? "\n- 매 응답 끝에 record_turn(학생 메시지와 내 답을 그대로) 한 번." : ""}`;
@@ -227,18 +230,22 @@ function mcpFor(code) {
 
   server.registerTool("note_judgment", {
     title: "대화 판단 기록",
-    description: "학생이 대화에서 판단을 말했을 때 원문 그대로 기록한다. target: image(이미지 전체, letter 필수) | element(이미지의 특정 요소, letter·element) | criterion(디자인 기준) | direction(탐색 방향) | unclear(대상이 특정되지 않음). kind: 유지 | 제외 | 부분 수정 | 기준 변경. 이미지 전체 판단만 캔버스에 '확인 전'으로 뜨고 학생이 고른다.",
+    description: "학생이 대화에서 판단을 말했을 때 원문 그대로 기록한다. target: image(이미지 전체, letter 필수) | element(이미지의 특정 요소, letter·element) | comparison(두 장 이상을 견주거나 중복이라 하나만 보겠다는 판단, letters 2개 이상) | criterion(디자인 기준) | direction(탐색 방향, 말한 이미지가 있으면 letters) | unclear(대상이 특정되지 않음). kind: 유지 | 제외 | 보류(지금은 판단하지 않음·이번엔 안 가져감) | 나중에 참고(지금은 안 쓰지만 남겨 둠) | 부분 수정 | 기준 변경. '이번엔 안 가져갈래요'를 제외로, '나중에 참고'를 유지로 바꾸지 않는다. 이미지 전체 판단만 캔버스에 '확인 전'으로 뜨고 학생이 고른다.",
     inputSchema: { student_words: z.string().max(2000), target: z.enum(TARGETS), kind: z.enum(UKINDS),
-      letter: z.string().max(4).optional(), element: z.string().max(200).optional() },
-  }, async ({ student_words, target, kind, letter, element }) => {
+      letter: z.string().max(4).optional(), element: z.string().max(200).optional(),
+      letters: z.array(z.string().max(4)).max(8).optional().describe("comparison·direction에서 학생이 함께 말한 이미지들") },
+  }, async ({ student_words, target, kind, letter, element, letters = [] }) => {
     const s = currentSession(code);
     if (!s) return err("탐색이 아직 시작되지 않았습니다.");
     const n = letter ? findNode(s.id, letter) : null;
     if ((target === "image" || target === "element") && !n) return err(`캔버스에 ${letter ?? "그 이미지"}가 없습니다. 대상이 불분명하면 target=unclear로 기록하세요.`);
+    const many = [...new Set(letters)].map((l) => findNode(s.id, l)).filter(Boolean);
+    if (target === "comparison" && many.length < 2) return err("comparison은 캔버스에 있는 이미지 두 장 이상(letters)이 필요합니다.");
     const num = (db.prepare("SELECT max(num) m FROM utterances WHERE session_id=?").get(s.id)?.m ?? 0) + 1;
     const pending = target === "image";
-    db.prepare("INSERT INTO utterances(id,session_id,num,words,target,kind,node_id,element,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-      .run(id(), s.id, num, student_words, target, kind, n?.id ?? null, target === "element" ? (element || null) : null, pending ? "proposed" : "recorded", now());
+    db.prepare("INSERT INTO utterances(id,session_id,num,words,target,kind,node_id,element,status,created_at,node_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(id(), s.id, num, student_words, target, kind, n?.id ?? null, target === "element" ? (element || null) : null, pending ? "proposed" : "recorded", now(),
+        many.length ? JSON.stringify(many.map((m) => m.id)) : null);
     if (n) logEvent(code, s.id, "focus", { node_id: n.id });
     const tail = pending ? `${n.letter}에 '대화 판단 · 확인 전'으로 표시했습니다. 판단은 학생이 캔버스에서 고릅니다. 대신 고르거나 재촉하지 마세요.`
       : target === "criterion" ? "기준에 관한 말로 기록했습니다. 학생이 기준을 바꾸겠다고 했다면 open_criterion을 부르세요(대신 적지 않기)."
