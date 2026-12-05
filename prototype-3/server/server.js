@@ -853,7 +853,7 @@ function joinPage(res, code, email) {
 app.get("/img/:id", (req, res) => {
   const row = db.prepare("SELECT mime, data FROM images WHERE id=?").get(req.params.id);
   if (!row) return res.sendStatus(404);
-  res.set("Content-Type", row.mime).set("Cache-Control", "private, max-age=86400").send(Buffer.from(row.data));
+  res.set("Content-Type", row.mime).set("Cache-Control", "private, max-age=31536000, immutable").send(Buffer.from(row.data));
 });
 
 
