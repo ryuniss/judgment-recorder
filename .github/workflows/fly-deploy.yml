@@ -1,5 +1,11 @@
-# prototype-3 브랜치에 push하면 Fly.io에 자동 배포한다(Render 자동 배포를 대신).
-# 저장소 Settings → Secrets → Actions에 FLY_API_TOKEN(배포 전용 토큰)을 넣어야 동작한다.
+# prototype-3 브랜치에 push하면 Fly.io에 배포한다(Render 자동 배포를 대신).
+# 처음 한 번은 앱·디스크·비밀값도 만든다(이미 있으면 건너뜀). 터미널 없이 GitHub 비밀값만으로 동작한다.
+# 필요한 저장소 비밀값(Settings → Secrets and variables → Actions):
+#   FLY_API_TOKEN        Fly.io 조직 토큰(대시보드 → Tokens)
+#   GOOGLE_CLIENT_ID     Google OAuth 클라이언트 ID
+#   GOOGLE_CLIENT_SECRET Google OAuth 클라이언트 보안 비밀번호
+#   ADMIN_KEY            관리자 키(기수 내려받기·삭제용, 24자 이상 아무 문자열)
+# 이 저장소는 공개라 실행 기록도 공개된다: 비밀값을 출력하지 않는다.
 name: Fly deploy (prototype-3)
 on:
   push:
@@ -10,17 +16,54 @@ concurrency: fly-deploy
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: prototype-3/server
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      APP: judgment-recorder-3
     steps:
       - name: 토큰이 없으면 건너뜀(Fly.io로 옮기기 전)
         id: guard
-        env: { T: "${{ secrets.FLY_API_TOKEN }}" }
-        run: if [ -n "$T" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "FLY_API_TOKEN 없음 - 배포 건너뜀"; fi
+        working-directory: .
+        run: if [ -n "$FLY_API_TOKEN" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "FLY_API_TOKEN 없음 - 배포 건너뜀"; fi
       - if: steps.guard.outputs.go == '1'
         uses: actions/checkout@v4
       - if: steps.guard.outputs.go == '1'
         uses: superfly/flyctl-actions/setup-flyctl@master
-      - if: steps.guard.outputs.go == '1'
-        run: flyctl deploy --remote-only
-        working-directory: prototype-3/server
+      - name: 처음 한 번 - 앱 만들기
+        if: steps.guard.outputs.go == '1'
+        run: flyctl apps list --json | grep -q "\"$APP\"" || flyctl apps create "$APP"
+      - name: 처음 한 번 - 디스크(5GB, 도쿄) 만들기
+        if: steps.guard.outputs.go == '1'
+        run: |
+          if [ "$(flyctl volumes list -a "$APP" --json | grep -c '"name": *"data"')" = "0" ]; then
+            flyctl volumes create data -a "$APP" --region nrt --size 5 --yes
+          fi
+      - name: 비밀값 넣기(값은 출력하지 않음)
+        if: steps.guard.outputs.go == '1'
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          have=$(flyctl secrets list -a "$APP" --json | grep -o '"Name": *"[A-Z_]*"' | sed 's/.*"\([A-Z_]*\)"$/\1/' | tr '\n' ' ')
+          args=()
+          [ -n "$GOOGLE_CLIENT_ID" ] && args+=("GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID")
+          [ -n "$GOOGLE_CLIENT_SECRET" ] && args+=("GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET")
+          [ -n "$ADMIN_KEY" ] && args+=("ADMIN_KEY=$ADMIN_KEY")
+          # 로그인 토큰 서명용 비밀은 처음 한 번만 만든다(바꾸면 모든 커넥터 로그인이 풀림)
+          case " $have " in *" SESSION_SECRET "*) ;; *) args+=("SESSION_SECRET=$(openssl rand -hex 32)");; esac
+          if [ ${#args[@]} -gt 0 ]; then flyctl secrets set -a "$APP" --stage "${args[@]}" > /dev/null; fi
+          echo "설정된 비밀값 이름: $have"
+      - name: 배포
+        if: steps.guard.outputs.go == '1'
+        run: flyctl deploy -a "$APP" --remote-only --ha=false
+      - name: 서버 확인
+        if: steps.guard.outputs.go == '1'
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS "https://$APP.fly.dev/health"; then echo; echo "서버 정상"; exit 0; fi
+            sleep 6
+          done
+          echo "서버 응답 없음"; exit 1
