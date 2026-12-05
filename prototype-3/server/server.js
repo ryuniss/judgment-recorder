@@ -44,7 +44,9 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   // 분석에서 판단 변화는 entry IS NULL인 기록만 센다. 지우지 않고 남겨 두어 실수 입력도 따로 볼 수 있다.
   "ALTER TABLE node_judgments ADD COLUMN entry TEXT", "ALTER TABLE node_judgments ADD COLUMN entry_at TEXT",
   "ALTER TABLE utterances ADD COLUMN node_ids TEXT",
-  "ALTER TABLE sessions ADD COLUMN cohort TEXT", // 비교·중복 판단이 가리키는 이미지들
+  "ALTER TABLE sessions ADD COLUMN cohort TEXT",
+  "ALTER TABLE nodes ADD COLUMN prompt_id TEXT", // 프롬프트 카드에서 올린 결과
+ // 비교·중복 판단이 가리키는 이미지들
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
 
 const id = () => crypto.randomBytes(8).toString("hex");
@@ -82,6 +84,7 @@ function state(code, { rawLimit = 12 } = {}) {
     return { id: n.id, letter: n.letter, name: n.name, origin: n.origin, created_at: n.created_at,
       image_url: n.image_id ? `${PUBLIC_URL}/img/${n.image_id}` : null, parents: JSON.parse(n.parents || "[]"), group_id: n.group_id ?? null,
       source: n.source_url || n.source_host ? { url: n.source_url, page: n.source_page, host: n.source_host, via: n.source_via } : null,
+      prompt_id: n.prompt_id ?? null,
       judgment: h.at(-1) || null, history: h };
   });
   const focus = db.prepare("SELECT payload FROM events WHERE session_id=? AND type='focus' ORDER BY created_at DESC LIMIT 1").get(sid);
@@ -94,10 +97,12 @@ function state(code, { rawLimit = 12 } = {}) {
   const clusters = db.prepare("SELECT * FROM rounds WHERE session_id=? AND kind='cluster' AND confirmed_at IS NOT 'deleted' ORDER BY created_at").all(sid).map((g) => ({
     id: g.id, num: g.num, name: g.name, label: g.name || `묶음 ${g.num}`, created_at: g.created_at,
     members: db.prepare("SELECT node_id FROM cluster_members WHERE cluster_id=? ORDER BY added_at").all(g.id).map((r) => r.node_id) }));
+  const prompts = db.prepare("SELECT * FROM prompts WHERE session_id=? ORDER BY num").all(sid)
+    .map((p) => ({ ...p, label: `P${p.num}`, based_on: JSON.parse(p.based_on || "[]"), results: db.prepare("SELECT id FROM nodes WHERE prompt_id=?").all(p.id).map((r) => r.id) }));
   const utterances = db.prepare("SELECT * FROM utterances WHERE session_id=? AND status!='dismissed' ORDER BY num").all(sid)
     .map((u) => ({ ...u, node_ids: JSON.parse(u.node_ids || "[]") }));
   const concepts = db.prepare("SELECT text, created_at FROM concepts WHERE session_id=? ORDER BY created_at").all(sid);
-  return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
+  return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, prompts, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
     current_criterion: criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === 1).at(-1) || null,
     current_criteria: [1, 2, 3].map((r) => criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === r).at(-1)).filter((c) => c && c.text),
     proposal: criteria.filter((c) => c.status === "proposed").at(0) || null, // 오래된 것부터 하나씩 보여 준다
@@ -119,7 +124,8 @@ function summaryText(s) {
     ...s.current_criteria.map((c) => `${c.rank ?? 1}순위 기준(학생 작성): ${c.text}`)];
   for (const n of s.nodes) {
     const from = n.parents.map((p) => s.nodes.find((x) => x.id === p)?.letter ?? s.ideas.find((x) => x.id === p)?.label ?? s.groups.find((x) => x.id === p)?.label).filter(Boolean).join("+");
-    lines.push(`${n.letter}${n.name ? " " + n.name : ""}${from ? ` (← ${from})` : ""}: ${n.judgment ? n.judgment.label : "판단 전"}${n.judgment ? (n.judgment.reason ? ` / 이유 "${n.judgment.reason}"` : " / 이유 미기록") : ""}`);
+    const pr = n.prompt_id && s.prompts?.find((p) => p.id === n.prompt_id);
+    lines.push(`${n.letter}${n.name ? " " + n.name : ""}${from ? ` (← ${from})` : ""}${pr ? ` [${pr.label} 결과]` : ""}: ${n.judgment ? n.judgment.label : "판단 전"}${n.judgment ? (n.judgment.reason ? ` / 이유 "${n.judgment.reason}"` : " / 이유 미기록") : ""}`);
   }
   const lbl = (id) => s.nodes.find((x) => x.id === id)?.letter ?? s.ideas.find((x) => x.id === id)?.label ?? s.groups.find((x) => x.id === id)?.label;
   for (const g of s.groups) {
@@ -155,7 +161,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v19.html";
+const VIEW_URI = "ui://judgment/canvas-v20.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -172,6 +178,7 @@ const RULES = `판단 기록 캔버스 규칙:
 - 판단(이걸로 갈게요·더 탐색할래요·아직 모르겠어요·빼요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
 - 이미지는 알파벳(A, B…)으로 가리킨다. 학생이 이미지 내용을 물으면 view_image로 본다. 이 대화에서 이미 본 이미지는 다시 부르지 않는다.
 - 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 미루거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/비교/기준/방향/불명확). "이번엔 안 가져갈래요"는 보류, "나중에 참고"는 나중에 참고로 둔다. 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
+- 생성 도구용 프롬프트를 써 줄 때만 note_prompt(프롬프트, 바탕 이미지) 한 번. 학생은 캔버스의 프롬프트 카드에서 결과를 올린다.
 - 한 발화를 note_judgment와 note_summary에 겹쳐 올리지 않는다. 학생이 캔버스에 이미 고른 판단과 적은 이유(도구 결과·get_canvas_state에 있음)는 다시 고르라고 하거나 다시 묻지 말고, 그 내용에 이어서 말한다.
 - 판단 창·기준 창을 연 뒤에는 "창에서 직접 골라 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
 - 대화에서 결론·결정·새로 알게 된 점이 나오면(학생이 말했거나 동의한 것) 스스로 note_summary로 한두 문장 올린다(관련 이미지·콘셉트 연결). 한 응답에 최대 하나, 단순한 질문·답에는 올리지 않는다. 학생에게 확인을 재촉하지 않는다(학생 확인 전엔 학생 판단이 아님).${RECORD_TURNS ? "\n- 매 응답 끝에 record_turn(학생 메시지와 내 답을 그대로) 한 번." : ""}`;
@@ -264,6 +271,19 @@ function mcpFor(code) {
       : "학생 말 그대로 기록했습니다. 이미지 판단으로 바꾸지 마세요."
         + ((n || many.length) ? `\n${[...(cn ? [cn] : []), ...many.map((m) => st0.nodes.find((x) => x.id === m.id)).filter(Boolean)].map((x) => canvasJudgmentLine(st0, x)).join("\n")}` : "");
     return { content: [{ type: "text", text: `대화 판단${num}: ${tail}` }] };
+  });
+
+  server.registerTool("note_prompt", {
+    title: "프롬프트 카드",
+    description: "학생이 생성 도구(Vizcom·미드저니 등)에 넣을 프롬프트를 써 줄 때만 한 번. prompt는 쓴 프롬프트 그대로, based_on은 바탕이 된 캔버스 이미지 알파벳(없으면 빈 배열).",
+    inputSchema: { prompt: z.string().max(3000), based_on: z.array(z.string().max(4)).max(8) },
+  }, async ({ prompt, based_on }) => {
+    const s = currentSession(code);
+    if (!s) return err("탐색이 아직 시작되지 않았습니다.");
+    const ids = [...new Set(based_on)].map((l) => findNode(s.id, l)?.id).filter(Boolean);
+    const num = (db.prepare("SELECT max(num) m FROM prompts WHERE session_id=?").get(s.id)?.m ?? 0) + 1;
+    db.prepare("INSERT INTO prompts(id,session_id,num,text,based_on,created_at) VALUES(?,?,?,?,?,?)").run(id(), s.id, num, prompt, JSON.stringify(ids), now());
+    return { content: [{ type: "text", text: `P${num}` }] };
   });
 
   server.registerTool("note_summary", {
@@ -419,10 +439,11 @@ function mcpFor(code) {
     description: "학생이 올린 이미지와 학생이 고른 출처 저장",
     inputSchema: { image: z.string().max(8_000_000), thumb: z.string().max(1_000_000).optional().describe("AI가 볼 축소본(768px)"), name: z.string().max(60).optional(),
       group_id: z.string().optional().describe("생성 묶음에 넣을 때. 출처는 묶음 단위라 parents는 무시"),
-      parents: z.array(z.string()).max(12), origin: z.enum(["버튼", "끌어다 놓기", "한꺼번에", "웹에서 끌어다 놓기", "붙여넣기"]),
+      parents: z.array(z.string()).max(12), origin: z.enum(["버튼", "끌어다 놓기", "한꺼번에", "웹에서 끌어다 놓기", "붙여넣기", "프롬프트 카드"]),
+      prompt_id: z.string().optional(),
       source: z.object({ url: z.string().max(4096).optional(), page: z.string().max(4096).optional(), via: z.string().max(40).optional() }).optional() },
     _meta: appOnly,
-  }, async ({ image, thumb, name, parents, origin, group_id, source }) => {
+  }, async ({ image, thumb, name, parents, origin, group_id, source, prompt_id }) => {
     const s = currentSession(code);
     if (!s) return err("먼저 디자인 콘셉트와 판단 기준을 적어 주세요.");
     const m = image.match(/^data:(image\/(png|jpeg|webp|gif));base64,(.+)$/);
@@ -440,9 +461,10 @@ function mcpFor(code) {
     const nid = id();
     const host = (() => { try { return new URL(source?.url || source?.page || "").hostname || null; } catch { return null; } })();
     const okUrl = (u) => (u && /^https?:\/\//i.test(u) ? u : null); // data:·blob: 주소는 저장하지 않는다
-    db.prepare("INSERT INTO nodes(id,session_id,letter,name,image_id,thumb_id,parents,origin,author,created_at,group_id,source_url,source_page,source_host,source_via) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    const pid = prompt_id && db.prepare("SELECT id FROM prompts WHERE id=? AND session_id=?").get(prompt_id, s.id)?.id;
+    db.prepare("INSERT INTO nodes(id,session_id,letter,name,image_id,thumb_id,parents,origin,author,created_at,group_id,source_url,source_page,source_host,source_via,prompt_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(nid, s.id, letterFor(count), (name || "").trim() || null, iid, tid, JSON.stringify(group_id ? [] : parents.filter((p) => known.has(p))), origin, "student", t, group_id ?? null,
-        okUrl(source?.url), okUrl(source?.page), host, source?.via ?? null);
+        okUrl(source?.url), okUrl(source?.page), host, source?.via ?? null, pid ?? null);
     logEvent(code, s.id, "focus", { node_id: nid });
     return ok(`${letterFor(count)}를 올렸습니다.`);
   });
@@ -979,7 +1001,7 @@ app.get("/admin/export", admin, (_q, res) => {
   const t = (n) => db.prepare(`SELECT * FROM ${n}`).all();
   res.json({ exported_at: now(), participants: t("participants"), sessions: t("sessions"), raw: t("raw"),
     criteria: t("criteria"), concepts: t("concepts"), groups: t("rounds"), cluster_members: t("cluster_members"), nodes: t("nodes"), ideas: t("ideas"), positions: t("positions"), node_judgments: t("node_judgments"), relayed_turns: t("relayed_turns"),
-    utterances: t("utterances"), events: t("events"), judgments: t("judgments"), review_triggers: t("review_triggers") });
+    utterances: t("utterances"), prompts: t("prompts"), events: t("events"), judgments: t("judgments"), review_triggers: t("review_triggers") });
 });
 
 // ----- 기수별 관리: 목록 → 지금 기수 바꾸기 → 내려받기(이미지 목록 포함) → 내려받은 기록이 있을 때만 지우기 -----
@@ -1003,7 +1025,7 @@ app.get("/admin/export-cohort", admin, (req, res) => {
   const out = { cohort, exported_at: now(), sessions: ss, participants: db.prepare(`SELECT * FROM participants WHERE code IN (${ph(codes)})`).all(...codes),
     identities: db.prepare(`SELECT provider,email,name,code,created_at FROM identities WHERE code IN (${ph(codes)})`).all(...codes),
     criteria: bySid("criteria"), concepts: bySid("concepts"), rounds, nodes, node_judgments: bySid("node_judgments"), ideas: bySid("ideas"), positions: bySid("positions"),
-    utterances: bySid("utterances"), events: bySid("events"), relayed_turns: bySid("relayed_turns"), judgments: bySid("judgments"), review_triggers: bySid("review_triggers"),
+    utterances: bySid("utterances"), prompts: bySid("prompts"), events: bySid("events"), relayed_turns: bySid("relayed_turns"), judgments: bySid("judgments"), review_triggers: bySid("review_triggers"),
     cluster_members: rounds.length ? db.prepare(`SELECT * FROM cluster_members WHERE cluster_id IN (${ph(rounds.map((r) => r.id))})`).all(...rounds.map((r) => r.id)) : [],
     images: imageIds.map((i) => ({ id: i, url: `${PUBLIC_URL}/img/${i}` })) };
   const eid = id();
@@ -1026,7 +1048,7 @@ app.post("/admin/purge-cohort", admin, (req, res) => {
   try {
     const rids = db.prepare(`SELECT id FROM rounds WHERE session_id IN (${ph})`).all(...sids).map((r) => r.id);
     if (rids.length) counts.cluster_members = db.prepare(`DELETE FROM cluster_members WHERE cluster_id IN (${rids.map(() => "?").join(",")})`).run(...rids).changes;
-    for (const t of ["criteria", "concepts", "rounds", "nodes", "node_judgments", "ideas", "positions", "utterances", "events", "relayed_turns", "judgments", "review_triggers"])
+    for (const t of ["criteria", "concepts", "rounds", "nodes", "node_judgments", "ideas", "positions", "utterances", "prompts", "events", "relayed_turns", "judgments", "review_triggers"])
       counts[t] = db.prepare(`DELETE FROM ${t} WHERE session_id IN (${ph})`).run(...sids).changes;
     for (const i of imgs) counts.images = (counts.images || 0) + db.prepare("DELETE FROM images WHERE id=?").run(i).changes;
     counts.sessions = db.prepare(`DELETE FROM sessions WHERE id IN (${ph})`).run(...sids).changes;

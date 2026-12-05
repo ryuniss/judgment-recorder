@@ -186,6 +186,7 @@ function renderInner() {
       ${Object.keys(S.positions || {}).length ? `<button class="ghost" data-act="relayout">자동 정렬</button>` : ""}
       <button class="sec" data-act="pick" aria-pressed="${picking}">${picking ? "묶기 그만" : "묶기"}</button>
       <button class="primary" data-act="upload">이미지 올리기</button></div>
+    ${promptStrip()}
     ${clusterItems().length ? `<div class="clist"><span class="k">내 묶음</span>${clusterItems().map((c) => `<button type="button" class="cchip" data-cl="${c.id}" aria-pressed="${showCluster === c.id}">${esc(c.label)} <span class="mut">${c.members.length}</span></button>`).join("")}</div>` : ""}
   </div>
   <div class="body">
@@ -253,6 +254,46 @@ function panelHtml(nd) {
 }
 
 // 판단: 누르면 바로 기록. 이유·기준은 고르지 않아도 되고, 대화에서 이미 말한 이유는 연결해서 보여 준다
+// 프롬프트 카드: 최근 3개. [결과 올리기] 또는 카드 위에 끌어다 놓으면 출처가 바탕 이미지로 정해진다
+function promptStrip() {
+  const ps = (S.prompts || []).slice(-3).reverse();
+  if (!ps.length) return "";
+  const L = (ids) => ids.map((i) => nodeById(i)?.letter).filter(Boolean).join("·");
+  return `<div class="plist"><span class="k">프롬프트</span>${ps.map((p) => `<div class="pcard" data-prompt="${p.id}">
+    <div class="ph"><b>${esc(p.label)}</b> <span class="mut">${p.based_on.length ? `${esc(L(p.based_on))} 바탕` : "바탕 없음"}${p.results.length ? ` · 결과 ${esc(L(p.results))}` : ""}</span></div>
+    <div class="pt" title="${esc(p.text)}">${esc(p.text)}</div>
+    <div class="pa"><button class="ghost" data-pcopy="${p.id}">복사</button><button class="sec" data-pup="${p.id}">결과 올리기</button></div></div>`).join("")}
+    <span class="mut ph2">결과를 카드 위에 끌어다 놓아도 돼요</span></div>`;
+}
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch { /* 앱 화면 안에서는 막힐 수 있음 */ }
+  const ta = document.createElement("textarea"); ta.value = t; ta.style.cssText = "position:fixed;opacity:0"; document.body.appendChild(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch { ok = false; } ta.remove(); return ok;
+}
+function bindPrompts() {
+  root.querySelectorAll("[data-pcopy]").forEach((b) => (b.onclick = async () => {
+    const p = S.prompts.find((x) => x.id === b.dataset.pcopy);
+    toast((await copyText(p.text)) ? `${p.label} 프롬프트를 복사했어요` : "복사가 막혀 있어요. 대화창의 프롬프트를 복사해 주세요");
+  }));
+  root.querySelectorAll("[data-pup]").forEach((b) => (b.onclick = () => { const p = S.prompts.find((x) => x.id === b.dataset.pup); pickFile(p.based_on, p.id); }));
+  root.querySelectorAll(".pcard").forEach((card) => {
+    const p = S.prompts.find((x) => x.id === card.dataset.prompt);
+    const ok = (e) => [...(e.dataTransfer?.types || [])].some((t) => t === "Files" || t === "text/uri-list" || t === "text/html");
+    card.addEventListener("dragover", (e) => { if (!ok(e)) return; e.preventDefault(); e.stopPropagation(); card.classList.add("droptarget"); });
+    card.addEventListener("dragleave", () => card.classList.remove("droptarget"));
+    card.addEventListener("drop", (e) => {
+      e.preventDefault(); e.stopPropagation(); card.classList.remove("droptarget");
+      const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith("image/"));
+      uploadPrompt = p.id;
+      if (fs.length > 1) return openBatch(fs, p.based_on, "한꺼번에", true);
+      if (fs.length) return openSource(fs[0], p.based_on, "끌어다 놓기", true);
+      const hits = webImagesFrom(e.dataTransfer); // 웹 이미지는 가져온 뒤 같은 흐름으로(uploadPrompt는 그때까지 유지)
+      if (hits.length > 1) return importWebMany(hits, p.based_on, true);
+      return importWeb(hits[0] || null, p.based_on, true);
+    });
+  });
+}
+
 function judgeBlock(nd) {
   const j = nd.judgment, lb = j?.label;
   const said = (S.utterances || []).find((u) => u.node_judgment_id && u.node_judgment_id === j?.id);
@@ -427,7 +468,7 @@ function bind() {
   }));
   root.querySelectorAll("[data-drag]").forEach((g) => (g.onpointerdown = (e) => { if (e.target.closest("button")) return; startDrag(e, g, g.dataset.drag); }));
   root.querySelectorAll("[data-gedit]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); openGroup(groupItems().find((g) => g.id === b.dataset.gedit)); }));
-  act("upload", () => pickFile(S.focus_node_id ? [S.focus_node_id] : []));
+  act("upload", () => pickFile([]));
   act("child", () => pickFile([sel]));
   act("rename", async () => {
     const nd = nodeById(sel); if (!nd) return;
@@ -521,7 +562,7 @@ function bind() {
       render();
     }));
   }
-  bindDrop();
+  bindDrop(); bindPrompts();
   const vp = root.querySelector("#vp");
   if (vp) vp.onclick = (e) => { if (e.target === vp || e.target.classList.contains("stage")) { if (sel) { sel = null; render(); } } };
 }
@@ -559,11 +600,13 @@ function fit() {
 
 // ---------- 올리기 ----------
 let pendingParents = [];
-function pickFile(parents) { pendingParents = parents.filter(Boolean); fileInput.value = ""; fileInput.click(); }
+let uploadPrompt = null; // 프롬프트 카드에서 올릴 때 그 카드 id
+function pickFile(parents, promptId = null) { pendingParents = parents.filter(Boolean); uploadPrompt = promptId; fileInput.value = ""; fileInput.click(); }
 fileInput.multiple = true;
 fileInput.onchange = () => {
   const fs = [...(fileInput.files || [])].filter((f) => f.type.startsWith("image/"));
-  if (fs.length > 1) openBatch(fs, pendingParents, "한꺼번에"); else if (fs[0]) openSource(fs[0], pendingParents, "버튼");
+  const o = uploadPrompt ? "프롬프트 카드" : null;
+  if (fs.length > 1) openBatch(fs, pendingParents, o || "한꺼번에", !!uploadPrompt); else if (fs[0]) openSource(fs[0], pendingParents, o || "버튼", !!uploadPrompt);
 };
 
 function bindDrop() {
@@ -588,7 +631,8 @@ function bindDrop() {
   vp.addEventListener("drop", (e) => {
     e.preventDefault(); clear();
     const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith("image/"));
-    const on = !!target, parents = target ? [target] : (S.focus_node_id ? [S.focus_node_id] : []);
+    const on = !!target, parents = target ? [target] : []; // 빈 곳에 놓으면 출처는 비워 둔다(필요할 때만 학생이 고름)
+    uploadPrompt = null;
     target = null;
     if (!fs.length) { const hits = webImagesFrom(e.dataTransfer); return hits.length > 1 ? importWebMany(hits, parents, on) : importWeb(hits[0] || null, parents, on); }
     if (fs.length > 1) openBatch(fs, parents, "한꺼번에", on); else openSource(fs[0], parents, "끌어다 놓기", on);
@@ -645,7 +689,7 @@ function webFail(why) {
     <div class="row"><button class="primary" id="up">이미지 올리기</button><button class="sec" id="cancel">닫기</button></div></div>`;
   document.body.appendChild(scrim);
   scrim.querySelector("#cancel").onclick = () => scrim.remove();
-  scrim.querySelector("#up").onclick = () => { scrim.remove(); pickFile(S.focus_node_id ? [S.focus_node_id] : []); };
+  scrim.querySelector("#up").onclick = () => { scrim.remove(); pickFile([]); };
 }
 function dataUrlToFile(d) {
   const [head, b64] = d.split(","), mime = head.match(/data:([^;]+)/)?.[1] || "image/png";
@@ -686,7 +730,7 @@ async function importWebMany(hits, parents, on) {
 // 붙여넣기: 이미지(복사한 이미지)는 그대로, 주소 글자는 웹에서 가져오기
 document.addEventListener("paste", (e) => {
   if (!S?.session || mode !== "canvas" || document.querySelector(".scrim") || e.target.closest?.("input, textarea, [contenteditable]")) return;
-  const parents = S?.focus_node_id ? [S.focus_node_id] : [];
+  const parents = []; uploadPrompt = null;
   const fs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
   if (fs.length) { e.preventDefault(); return fs.length > 1 ? openBatch(fs, parents, "붙여넣기") : openSource(fs[0], parents, "붙여넣기", false, { via: "paste" }); }
   const hit = webImageFrom(e.clipboardData);
@@ -713,6 +757,7 @@ function shrink(file, max = 1400, q = 0.86) {
 }
 
 async function openSource(file, preset, origin, dropOn = false, source = null) {
+  const promptId = uploadPrompt; uploadPrompt = null; const pr = promptId && S.prompts?.find((x) => x.id === promptId);
   let data, thumb;
   try { data = await shrink(file); thumb = await shrink(file, 768, 0.8); } catch (e) { return toast(e.message); }
   const chosen = new Set(preset.filter((p) => nodeById(p)));
@@ -722,7 +767,8 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
     <h2>새 이미지 ${esc(nextLetter())}</h2><img class="prev" src="${data}" alt="">
     ${source?.url ? `<p class="mut">가져온 곳: ${esc(hostOf(source.url))} · 이미지는 이 캔버스에 저장돼요(링크가 사라져도 남아요). 판단은 아직 하지 않은 상태로 올라가요.</p>` : ""}
     <div><p style="font-weight:700;font-size:14px">어디서 이어졌나요? <span class="mut" style="font-weight:400">여러 개 고를 수 있어요</span></p>
-      ${auto ? `<p class="mut">${dropOn ? "놓은 이미지" : "마지막으로 이야기한 이미지"}를 미리 골라 두었어요. 맞지 않으면 바꿔 주세요.</p>` : ""}
+      ${pr ? `<p class="mut">${esc(pr.label)} 프롬프트의 결과로 올려요.${pr.based_on.length ? " 출처는 그 프롬프트의 바탕 이미지예요." : " 바탕 이미지가 없는 프롬프트예요."}</p>`
+        : auto ? `<p class="mut">놓은 이미지를 출처로 골라 두었어요. 맞지 않으면 바꿔 주세요.</p>` : ""}
       <div class="srcs" style="margin-top:8px">${sourceChoices().map((n) => `<button type="button" class="src" data-src="${n.id}" aria-pressed="${chosen.has(n.id)}">
         ${n.image_url ? `<img src="${esc(n.image_url)}" alt="">` : ""}${esc(tagOf(n))}</button>`).join("") || `<span class="mut">아직 이미지가 없어요. 처음 시작으로 올라가요.</span>`}</div>
       <p class="mut" style="margin-top:6px" id="srcHint"></p></div>
@@ -740,7 +786,7 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
   scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
   scrim.querySelector("#ok").onclick = async (e) => {
     e.target.disabled = true;
-    try { S = await call("app_add_node", { image: data, thumb, parents: [...chosen], origin, ...(source ? { source } : {}) }); }
+    try { S = await call("app_add_node", { image: data, thumb, parents: [...chosen], origin, ...(source ? { source } : {}), ...(promptId ? { prompt_id: promptId } : {}) }); }
     catch (err) { e.target.disabled = false; return toast(err.message); }
     scrim.remove();
     const nd = S.nodes.at(-1); sel = nd.id;
@@ -753,6 +799,7 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
 // 출처는 묶음 단위. 미리 고른 출처를 학생이 손대지 않으면 '자동 · 확인 전'으로 저장해 학생이 고른 출처와 섞이지 않게 한다.
 const BATCH_MAX = 8;
 async function openBatch(files, preset, origin, dropOn = false) {
+  const promptId = uploadPrompt; uploadPrompt = null; const pr = promptId && S.prompts?.find((x) => x.id === promptId);
   const scrim = document.createElement("div"); scrim.className = "scrim";
   scrim.innerHTML = `<div class="sheet"><h2>한꺼번에 올리기</h2><p class="mut" id="prep">이미지 준비 중… 0/${files.length}</p></div>`;
   document.body.appendChild(scrim);
@@ -763,7 +810,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
   }
   if (!list.length) { scrim.remove(); return toast("이미지를 읽지 못했어요."); }
   const chosen = new Set(preset.filter((p) => nodeById(p)));
-  let touched = false, gid = null, name = "";
+  let touched = !!pr, gid = null, name = pr ? `${pr.label} 결과` : ""; // 프롬프트 카드의 바탕 이미지는 학생이 고른 것과 같게 본다
   const base = S.nodes.length;
   const letterAt = (n) => { let s = ""; n += 1; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
   const lettersOf = (set) => [...set].map((c) => nodeById(c)?.letter).filter(Boolean).join(" + ");
@@ -777,7 +824,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
       <div><p style="font-weight:700;font-size:14px">어디서 이어졌나요? <span class="mut" style="font-weight:400">묶음 전체에 붙어요</span></p>
         <div class="srcs" style="margin-top:8px">${sourceChoices().map((s) => `<button type="button" class="src" data-src="${s.id}" aria-pressed="${chosen.has(s.id)}">${s.image_url ? `<img src="${esc(s.image_url)}" alt="">` : ""}${esc(tagOf(s))}</button>`).join("") || `<span class="mut">아직 이미지가 없어요. 처음 시작으로 올라가요.</span>`}</div>
         <p class="mut" style="margin-top:6px">${chosen.size && !touched
-          ? `${dropOn ? "놓은 이미지" : "마지막으로 이야기한 이미지"}(${lettersOf(chosen)})를 미리 골라 두었어요. 그대로 두면 '자동 · 확인 전'으로 저장돼요. 누르면 내가 고른 출처가 돼요.`
+          ? `놓은 이미지(${lettersOf(chosen)})를 출처로 골라 두었어요. 그대로 두면 '자동 · 확인 전'으로 저장돼요. 누르면 내가 고른 출처가 돼요.`
           : chosen.size ? `출처: ${lettersOf(chosen)}` : "아무것도 고르지 않으면 처음 시작(새 갈래)으로 올라가요."}</p></div>
       <div class="row"><button class="primary" id="ok" ${n ? "" : "disabled"}>${n}장 올리기</button><button class="sec" id="cancel">취소</button></div>
       <p class="mut" id="prog" role="status"></p>`;
@@ -805,7 +852,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
     const failed = [];
     for (const [k, it] of todo.entries()) {
       prog.textContent = `올리는 중… ${k + 1}/${todo.length}`;
-      try { S = await call("app_add_node", { image: it.data, thumb: it.thumb, parents: [], origin, group_id: gid, ...(it.source ? { source: it.source } : {}) }); }
+      try { S = await call("app_add_node", { image: it.data, thumb: it.thumb, parents: [], origin, group_id: gid, ...(it.source ? { source: it.source } : {}), ...(promptId ? { prompt_id: promptId } : {}) }); }
       catch { failed.push(it); }
     }
     if (failed.length) {
@@ -955,6 +1002,7 @@ function DEMO() {
     proposal: { id: "p1", text: "광원이 직접 보이지 않을 것", status: "proposed" },
     focus_node_id: "n3",
     positions: {},
+    prompts: [{ id: "p1", num: 1, label: "P1", text: "desk lamp, deep shade, arched frame, frosted glass, soft warm glow", based_on: ["n1"], results: [] }],
     utterances: [
       { id: "u1", num: 1, words: "D는 빼자", target: "image", kind: "제외", node_id: "n4", element: null, status: "proposed", created_at: t + "22" },
       { id: "u2", num: 2, words: "B의 패널 테두리는 별로야", target: "element", kind: "제외", node_id: "n2", element: "패널 테두리", status: "recorded", created_at: t + "23" },

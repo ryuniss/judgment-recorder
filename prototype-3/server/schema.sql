@@ -70,3 +70,7 @@ CREATE TABLE IF NOT EXISTS utterances (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS exports (id TEXT PRIMARY KEY, cohort TEXT NOT NULL, sessions INTEGER NOT NULL, nodes INTEGER NOT NULL, images INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS purges (id TEXT PRIMARY KEY, cohort TEXT NOT NULL, export_id TEXT NOT NULL, counts TEXT NOT NULL, created_at TEXT NOT NULL);
+
+-- 프롬프트 카드: AI가 생성 도구(Vizcom 등)용 프롬프트를 줄 때 그 프롬프트와 바탕 이미지를 남긴다.
+-- 학생이 카드에서 결과를 올리면 출처가 바탕 이미지로 정해지고 nodes.prompt_id로 이어진다. 'AI가 제안한 프롬프트'이며 실제로 쓴 프롬프트와 다를 수 있다.
+CREATE TABLE IF NOT EXISTS prompts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, num INTEGER NOT NULL, text TEXT NOT NULL, based_on TEXT, created_at TEXT NOT NULL);

@@ -1,0 +1,41 @@
+import { Client } from "/home/claude/judgment-recorder/prototype-3/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
+import { StreamableHTTPClientTransport } from "/home/claude/judgment-recorder/prototype-3/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js";
+import fs from "node:fs"; import pw from "/opt/npm-tools/node_modules/playwright/index.js";
+const code = fs.readFileSync("code4", "utf8").trim(); const out = []; const ok = (n, c, x = "") => out.push(`${c ? "PASS" : "FAIL"} ${n} ${x}`);
+const c = new Client({ name: "t", version: "1" }); await c.connect(new StreamableHTTPClientTransport(new URL(`http://localhost:8799/mcp/${code}`)));
+const t = (n, a = {}) => c.callTool({ name: n, arguments: a }); const st = async () => (await t("app_get_state")).structuredContent;
+await t("app_save_session", { intent: "조명", criteria: [{ rank: 1, text: "눈부시지 않을 것" }] });
+const img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNkYGD4z8DAwMDEwMDAAAAMAAH/lBkR0wAAAABJRU5ErkJggg==";
+for (let i = 0; i < 3; i++) await t("app_add_node", { image: img, parents: [], origin: "버튼" });
+await t("app_set_judgment", { node_id: (await st()).nodes[2].id, label: "더 탐색할래요" }); // 초점이 C로
+const r = await t("note_prompt", { prompt: "desk lamp, arched frame, frosted glass", based_on: ["A"] });
+ok("note_prompt 결과는 짧게", r.content[0].text === "P1", JSON.stringify(r.content[0].text));
+const tr = await t("open_canvas", {});
+const uri = (await c.listTools()).tools.find((x) => x.name === "open_canvas")._meta.ui.resourceUri;
+const html = (await c.readResource({ uri })).contents[0].text;
+const b = await pw.chromium.launch(); const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
+p.on("pageerror", (e) => out.push("PAGEERR " + e.message));
+await p.exposeFunction("__callTool", async (x) => JSON.stringify(await c.callTool(JSON.parse(x)))); await p.exposeFunction("__log", () => {});
+await p.setContent(`<html><body style="margin:0"><script>${fs.readFileSync("host.bundle.js", "utf8")}</script></body></html>`);
+await p.evaluate(([h, r]) => window.startHost(h, r), [html, tr]); await p.waitForTimeout(2500);
+const f = p.frames()[1];
+ok("프롬프트 카드 표시", /P1/.test(await f.locator(".plist").innerText().catch(() => "")) && /A 바탕/.test(await f.locator(".plist").innerText()));
+await p.screenshot({ path: "prompt-strip.png" });
+// 빈 곳에 놓기: 출처 미리 고르지 않음(초점 C여도)
+const drop = (sel) => f.evaluate((sel) => { const c = document.createElement("canvas"); c.width = 40; c.height = 30; c.getContext("2d").fillRect(0, 0, 40, 30);
+  const dt = new DataTransfer(); dt.setData("text/html", `<img src="${c.toDataURL("image/png")}">`);
+  const el = document.querySelector(sel), rc = el.getBoundingClientRect(); const o = { dataTransfer: dt, bubbles: true, cancelable: true, clientX: rc.left + 10, clientY: rc.top + 10 };
+  el.dispatchEvent(new DragEvent("dragover", o)); el.dispatchEvent(new DragEvent("drop", o)); }, sel);
+await drop("#vp .stage svg"); await p.waitForTimeout(900);
+ok("빈 곳에 놓으면 출처 비어 있음", (await f.locator('.scrim [data-src][aria-pressed="true"]').count()) === 0);
+await f.evaluate(() => document.querySelectorAll(".scrim").forEach((s) => s.remove()));
+// 카드에 놓기 → 출처 A, prompt_id
+await drop(".pcard"); await p.waitForTimeout(900);
+const sh = await f.locator(".scrim .sheet").innerText();
+ok("카드에 놓으면 P1 결과·출처 A", /P1 프롬프트의 결과/.test(sh) && (await f.locator('.scrim [data-src][aria-pressed="true"]').count()) === 1);
+await f.click(".scrim #ok"); await p.waitForTimeout(1500);
+const s = await st(); const nd = s.nodes.at(-1);
+ok("저장: 출처 A + prompt_id", nd.parents[0] === s.nodes[0].id && nd.prompt_id === s.prompts[0].id);
+ok("AI 요약에 [P1 결과]", /\[P1 결과\]/.test((await t("get_canvas_state")).content[0].text));
+await p.waitForTimeout(500); ok("카드에 결과 표시", /결과 D/.test(await f.locator(".plist").innerText()));
+await b.close(); console.log(out.join("\n")); process.exit(0);
