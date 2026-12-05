@@ -246,7 +246,7 @@ function panelHtml(nd) {
       <button class="sec" data-act="child">여기서 이어서 올리기</button></div>
     ${judgeBlock(nd)}
     ${uttOf(nd.id).length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${uttOf(nd.id).map((u) =>
-      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
+      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.status === "supplement" ? " · 캔버스 판단에 덧붙음" : ""}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
       `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:#111">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
@@ -499,17 +499,20 @@ function bind() {
       });
     }));
     const rs = panel.querySelector("#reason"), rst = panel.querySelector("#rsave");
-    let saved = rs?.value ?? "", timer = null;
+    let saved = rs?.value ?? "", told = saved, timer = null;
     const saveReason = async (tell) => {
-      clearTimeout(timer); if (!rs || rs.value === saved) return;
-      const v = rs.value; if (rst) rst.textContent = "저장 중…";
-      try { S = await call("app_update_judgment", { judgment_id: jid(), reason: v }); saved = v; if (rst) rst.textContent = "저장됨"; }
-      catch (e) { if (rst) rst.textContent = "저장 안 됨"; return toast(e.message); }
-      if (tell) { const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${v.trim()}"`); }
+      clearTimeout(timer); if (!rs) return;
+      if (rs.value !== saved) {
+        const v = rs.value; if (rst) rst.textContent = "저장 중…";
+        try { S = await call("app_update_judgment", { judgment_id: jid(), reason: v }); saved = v; if (rst) rst.textContent = "저장됨"; }
+        catch (e) { if (rst) rst.textContent = "저장 안 됨"; return toast(e.message); }
+      }
+      if (tell && told !== saved) { told = saved; const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${saved.trim()}"`); }
     };
     if (rs) {
       rs.oninput = () => { if (rst) rst.textContent = "입력 중…"; clearTimeout(timer); timer = setTimeout(() => saveReason(false), 900); };
-      rs.onchange = () => saveReason(true);
+      // 칸을 벗어나면 저장 후 다시 그려서 아래 판단 이력의 '이유 미기록'도 바로 바뀌게 한다
+      rs.onchange = async () => { await saveReason(true); if (!panel.contains(document.activeElement) || document.activeElement !== rs) render(); };
     }
     panel.querySelectorAll("[data-cref]").forEach((b) => (b.onclick = async () => {
       await saveReason(true); // 이유를 먼저 저장해야 다시 그릴 때 사라지지 않는다
@@ -587,13 +590,32 @@ function bindDrop() {
     const fs = [...(e.dataTransfer?.files || [])].filter((x) => x.type.startsWith("image/"));
     const on = !!target, parents = target ? [target] : (S.focus_node_id ? [S.focus_node_id] : []);
     target = null;
-    if (!fs.length) return importWeb(webImageFrom(e.dataTransfer), parents, on);
+    if (!fs.length) { const hits = webImagesFrom(e.dataTransfer); return hits.length > 1 ? importWebMany(hits, parents, on) : importWeb(hits[0] || null, parents, on); }
     if (fs.length > 1) openBatch(fs, parents, "한꺼번에", on); else openSource(fs[0], parents, "끌어다 놓기", on);
   });
 }
 
 // ---------- 웹 이미지 끌어다 놓기 · 붙여넣기 ----------
 // 끌어온 데이터에서 이미지 주소를 찾는다: text/uri-list → text/html의 <img>(srcset 가장 큰 것) → text/plain
+// 여러 장을 함께 끌어온 경우(Vizcom은 한 번에 4장): 모든 이미지 주소를 모은다
+function webImagesFrom(dt) {
+  if (!dt) return [];
+  const out = [], seen = new Set(), add = (u, page) => { if (!u) return; u = u.trim(); try { if (page) u = new URL(u, page).toString(); } catch { /* 그대로 */ } if (!seen.has(u)) { seen.add(u); out.push({ url: u, page }); } };
+  const html = dt.getData("text/html") || "";
+  let page = null;
+  if (html) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    page = doc.querySelector("base[href]")?.getAttribute("href") || null;
+    for (const img of doc.querySelectorAll("img")) {
+      const set = (img.getAttribute("srcset") || "").split(",").map((x) => x.trim().split(/\s+/)).filter((x) => x[0])
+        .map(([u, w]) => ({ u, w: parseFloat(w) || 1 })).sort((a, b) => b.w - a.w);
+      add(set[0]?.u || img.getAttribute("src"), page);
+    }
+  }
+  if (!out.length) for (const l of (dt.getData("text/uri-list") || "").split(/\r?\n/)) if (l && !l.startsWith("#")) add(l, page);
+  if (!out.length) { const one = webImageFrom(dt); if (one) out.push(one); }
+  return out.slice(0, BATCH_MAX);
+}
 function webImageFrom(dt) {
   if (!dt) return null;
   const html = dt.getData("text/html") || "";
@@ -642,6 +664,24 @@ async function importWeb(hit, parents, on) {
   catch (e) { wait.remove(); return webFail(e.message); }
   wait.remove();
   openSource(dataUrlToFile(r.data), parents, "웹에서 끌어다 놓기", on, { url: r.final_url || url, ...(page ? { page } : {}), via: "drop" });
+}
+async function importWebMany(hits, parents, on) {
+  const wait = document.createElement("div"); wait.className = "toast"; document.body.appendChild(wait);
+  const files = [], failed = [];
+  for (const [k, h] of hits.entries()) {
+    wait.textContent = `웹 이미지를 가져오는 중… ${k + 1}/${hits.length}`;
+    try {
+      let f;
+      if (/^data:image\//i.test(h.url)) { f = dataUrlToFile(h.url); f.source = { via: "data" }; }
+      else if (/^https?:\/\//i.test(h.url)) { const r = await call("app_fetch_image", { url: h.url, ...(h.page ? { page: h.page } : {}) }); f = dataUrlToFile(r.data); f.source = { url: r.final_url || h.url, ...(h.page ? { page: h.page } : {}), via: "drop" }; }
+      else throw new Error("주소 아님");
+      files.push(f);
+    } catch { failed.push(h.url); }
+  }
+  wait.remove();
+  if (!files.length) return webFail("끌어온 이미지를 하나도 가져오지 못했어요.");
+  if (failed.length) toast(`${failed.length}장은 가져오지 못했어요. 그 이미지는 복사해서 붙여 넣어 주세요.`);
+  openBatch(files, parents, "웹에서 끌어다 놓기", on);
 }
 // 붙여넣기: 이미지(복사한 이미지)는 그대로, 주소 글자는 웹에서 가져오기
 document.addEventListener("paste", (e) => {
@@ -718,7 +758,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
   document.body.appendChild(scrim);
   const list = [];
   for (const [k, f] of files.entries()) {
-    try { list.push({ data: await shrink(f), thumb: await shrink(f, 768, 0.8), on: list.length < BATCH_MAX }); } catch { /* 못 읽은 파일은 뺀다 */ }
+    try { list.push({ data: await shrink(f), thumb: await shrink(f, 768, 0.8), on: list.length < BATCH_MAX, source: f.source || null }); } catch { /* 못 읽은 파일은 뺀다 */ }
     scrim.querySelector("#prep").textContent = `이미지 준비 중… ${k + 1}/${files.length}`;
   }
   if (!list.length) { scrim.remove(); return toast("이미지를 읽지 못했어요."); }
@@ -765,7 +805,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
     const failed = [];
     for (const [k, it] of todo.entries()) {
       prog.textContent = `올리는 중… ${k + 1}/${todo.length}`;
-      try { S = await call("app_add_node", { image: it.data, thumb: it.thumb, parents: [], origin, group_id: gid }); }
+      try { S = await call("app_add_node", { image: it.data, thumb: it.thumb, parents: [], origin, group_id: gid, ...(it.source ? { source: it.source } : {}) }); }
       catch { failed.push(it); }
     }
     if (failed.length) {

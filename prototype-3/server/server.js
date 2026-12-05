@@ -106,6 +106,12 @@ function state(code, { rawLimit = 12 } = {}) {
 }
 
 // 대화 AI에게 넘기는 짧은 요약(학생이 화면에서 한 것만, 평가 없이)
+// 학생이 캔버스에 이미 고른 판단·이유·기준 한 줄(대화에서 다시 묻지 않게 도구 결과에 붙인다)
+function canvasJudgmentLine(st, n) {
+  const j = n.judgment; if (!j) return `${n.letter}: 캔버스 판단 전`;
+  const c = j.criterion_ref && j.criterion_ref !== "none" ? st.current_criteria.find((x) => String(x.rank ?? 1) === j.criterion_ref) : null;
+  return `${n.letter}: 학생이 캔버스에서 '${j.label}'로 기록${j.reason ? `, 이유 "${j.reason}"` : ""}${c ? `, ${c.rank ?? 1}순위 기준 "${c.text}"` : j.criterion_ref === "none" ? ", 기준에 없는 이유" : ""}`;
+}
 function summaryText(s) {
   if (!s.session) return "아직 탐색이 시작되지 않았습니다. 학생이 캔버스에서 디자인 콘셉트와 판단 기준을 직접 적을 때까지 기다리세요.";
   s.ideas ??= [];
@@ -149,7 +155,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v18.html";
+const VIEW_URI = "ui://judgment/canvas-v19.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -166,7 +172,7 @@ const RULES = `판단 기록 캔버스 규칙:
 - 판단(이걸로 갈게요·더 탐색할래요·아직 모르겠어요·빼요)·이유·기준은 학생이 캔버스에서 정한다. 대신 정하거나 우열을 평가하거나 바꾸라고 권하지 않는다. 비교를 물으면 지금 기준을 짚고 학생 생각을 먼저 묻는다.
 - 이미지는 알파벳(A, B…)으로 가리킨다. 학생이 이미지 내용을 물으면 view_image로 본다. 이 대화에서 이미 본 이미지는 다시 부르지 않는다.
 - 말로 낸 새 아이디어 → note_idea(학생 말 그대로). 학생이 무언가를 고르거나 빼거나 미루거나 고치자는 판단을 말하면 → note_judgment(학생 말 그대로, 대상: 이미지 전체/부분 요소/비교/기준/방향/불명확). "이번엔 안 가져갈래요"는 보류, "나중에 참고"는 나중에 참고로 둔다. 부분에 대한 말을 이미지 전체 판단으로 바꾸지 않는다. 학생이 판단 창을 열어 달라고 하면 → open_judgment. "기준 바꿀래" → open_criterion. 학생이 말하지 않았는데 기준이 바뀐 듯하면 propose_criterion(제안만). "오늘은 여기까지" → end_session.
-- 한 발화를 note_judgment와 note_summary에 겹쳐 올리지 않는다. 학생에게 판단 이유를 다시 묻지 않는다.
+- 한 발화를 note_judgment와 note_summary에 겹쳐 올리지 않는다. 학생이 캔버스에 이미 고른 판단과 적은 이유(도구 결과·get_canvas_state에 있음)는 다시 고르라고 하거나 다시 묻지 말고, 그 내용에 이어서 말한다.
 - 판단 창·기준 창을 연 뒤에는 "창에서 직접 골라 주세요" 정도로 한두 문장만 답한다. 바꿀 내용·선택지·순위를 정리해 주거나 제안하지 않는다.
 - 대화에서 결론·결정·새로 알게 된 점이 나오면(학생이 말했거나 동의한 것) 스스로 note_summary로 한두 문장 올린다(관련 이미지·콘셉트 연결). 한 응답에 최대 하나, 단순한 질문·답에는 올리지 않는다. 학생에게 확인을 재촉하지 않는다(학생 확인 전엔 학생 판단이 아님).${RECORD_TURNS ? "\n- 매 응답 끝에 record_turn(학생 메시지와 내 답을 그대로) 한 번." : ""}`;
 
@@ -245,14 +251,18 @@ function mcpFor(code) {
     const many = [...new Set(letters)].map((l) => findNode(s.id, l)).filter(Boolean);
     if (target === "comparison" && many.length < 2) return err("comparison은 캔버스에 있는 이미지 두 장 이상(letters)이 필요합니다.");
     const num = (db.prepare("SELECT max(num) m FROM utterances WHERE session_id=?").get(s.id)?.m ?? 0) + 1;
-    const pending = target === "image";
+    const st0 = state(code), cn = n && st0.nodes.find((x) => x.id === n.id);
+    const already = target === "image" && cn?.judgment; // 캔버스에서 이미 판단한 이미지면 새 판단 후보를 만들지 않고 그 판단에 덧붙인다
+    const pending = target === "image" && !already;
     db.prepare("INSERT INTO utterances(id,session_id,num,words,target,kind,node_id,element,status,created_at,node_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-      .run(id(), s.id, num, student_words, target, kind, n?.id ?? null, target === "element" ? (element || null) : null, pending ? "proposed" : "recorded", now(),
+      .run(id(), s.id, num, student_words, target, kind, n?.id ?? null, target === "element" ? (element || null) : null, pending ? "proposed" : already ? "supplement" : "recorded", now(),
         many.length ? JSON.stringify(many.map((m) => m.id)) : null);
     if (n) logEvent(code, s.id, "focus", { node_id: n.id });
-    const tail = pending ? `${n.letter}에 '대화 판단 · 확인 전'으로 표시했습니다. 판단은 학생이 캔버스에서 고릅니다. 대신 고르거나 재촉하지 마세요.`
+    const tail = already ? `${canvasJudgmentLine(st0, cn)}. 이 말은 그 판단에 덧붙였습니다. 캔버스에서 다시 고르라고 하거나 이유를 다시 묻지 말고, 학생이 적은 내용에 이어서 말하세요.`
+      : pending ? `${n.letter}에 '대화 판단 · 확인 전'으로 표시했습니다. 판단은 학생이 캔버스에서 고릅니다. 대신 고르거나 재촉하지 마세요.`
       : target === "criterion" ? "기준에 관한 말로 기록했습니다. 학생이 기준을 바꾸겠다고 했다면 open_criterion을 부르세요(대신 적지 않기)."
-      : "학생 말 그대로 기록했습니다. 이미지 판단으로 바꾸지 마세요.";
+      : "학생 말 그대로 기록했습니다. 이미지 판단으로 바꾸지 마세요."
+        + ((n || many.length) ? `\n${[...(cn ? [cn] : []), ...many.map((m) => st0.nodes.find((x) => x.id === m.id)).filter(Boolean)].map((x) => canvasJudgmentLine(st0, x)).join("\n")}` : "");
     return { content: [{ type: "text", text: `대화 판단${num}: ${tail}` }] };
   });
 
@@ -341,7 +351,7 @@ function mcpFor(code) {
       if (!n) { content.push({ type: "text", text: `${l}: 캔버스에 없는 이미지입니다.` }); continue; }
       const row = db.prepare("SELECT i.mime, i.data FROM nodes n JOIN images i ON i.id = coalesce(n.thumb_id, n.image_id) WHERE n.id=?").get(n.id);
       const from = n.parents.map((p) => st.nodes.find((x) => x.id === p)?.letter ?? st.ideas.find((x) => x.id === p)?.label).filter(Boolean).join("+");
-      content.push({ type: "text", text: `${n.letter}${n.name ? " " + n.name : ""}${from ? ` (← ${from})` : ""} · 학생 판단: ${n.judgment ? n.judgment.label : "판단 전"}` });
+      content.push({ type: "text", text: `${n.letter}${n.name ? " " + n.name : ""}${from ? ` (← ${from})` : ""} · ${canvasJudgmentLine(st, n)}` });
       if (row) content.push({ type: "image", data: Buffer.from(row.data).toString("base64"), mimeType: row.mime });
     }
     logEvent(code, st.session.id, "view_image", { letters });

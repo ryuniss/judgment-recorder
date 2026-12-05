@@ -1,0 +1,41 @@
+import { Client } from "/home/claude/judgment-recorder/prototype-3/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
+import { StreamableHTTPClientTransport } from "/home/claude/judgment-recorder/prototype-3/server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js";
+import fs from "node:fs"; import pw from "/opt/npm-tools/node_modules/playwright/index.js";
+const code = fs.readFileSync("code3", "utf8").trim(); const out = []; const ok = (n, c, x = "") => out.push(`${c ? "PASS" : "FAIL"} ${n} ${x}`);
+const c = new Client({ name: "t", version: "1" }); await c.connect(new StreamableHTTPClientTransport(new URL(`http://localhost:8799/mcp/${code}`)));
+const t = (n, a = {}) => c.callTool({ name: n, arguments: a }); const st = async () => (await t("app_get_state")).structuredContent;
+await t("app_save_session", { intent: "의자", criteria: [{ rank: 1, text: "경계가 느껴질 것" }] });
+const img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNkYGD4z8DAwMDEwMDAAAAMAAH/lBkR0wAAAABJRU5ErkJggg==";
+await t("app_add_node", { image: img, parents: [], origin: "버튼" });
+const tr = await t("open_canvas", {});
+const uri = (await c.listTools()).tools.find((x) => x.name === "open_canvas")._meta.ui.resourceUri;
+const html = (await c.readResource({ uri })).contents[0].text;
+const b = await pw.chromium.launch(); const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
+p.on("pageerror", (e) => out.push("PAGEERR " + e.message));
+await p.exposeFunction("__callTool", async (x) => JSON.stringify(await c.callTool(JSON.parse(x)))); await p.exposeFunction("__log", () => {});
+await p.setContent(`<html><body style="margin:0"><script>${fs.readFileSync("host.bundle.js", "utf8")}</script></body></html>`);
+await p.evaluate(([h, r]) => window.startHost(h, r), [html, tr]); await p.waitForTimeout(2500);
+const f = p.frames()[1];
+// B2: 이유 저장 후 이력 갱신
+await f.locator(".node").first().click(); await p.waitForTimeout(300); await f.click('[data-label="빼요"]'); await p.waitForTimeout(800);
+await f.fill("#reason", "경계가 안 느껴짐"); await f.locator("#reason").dispatchEvent("input"); await p.waitForTimeout(1300);
+await f.locator("#reason").blur(); await p.waitForTimeout(800);
+const hist = await f.locator(".panel .hist").last().innerText().catch(() => "");
+ok("B2 이유 저장 뒤 이력에 이유 표시", hist.includes("경계가 안 느껴짐") && !hist.includes("이유 미기록"), JSON.stringify(hist.slice(0, 80)));
+// B3: 캔버스에 이미 판단한 A에 대화 판단 → 덧붙임 + 결과에 판단·이유
+const r = await t("note_judgment", { student_words: "A는 역시 빼는 게 맞아요", target: "image", kind: "제외", letter: "A" });
+const txt = r.content[0].text; ok("B3 도구 결과에 캔버스 판단·이유", /빼요/.test(txt) && /경계가 안 느껴짐/.test(txt), txt.slice(0, 90));
+let s = await st(); ok("B3 확인 전 후보를 만들지 않고 덧붙임", s.utterances.at(-1).status === "supplement");
+const vi = await t("view_image", { letters: ["A"] }); ok("B3 view_image에도 이유", /경계가 안 느껴짐/.test(vi.content[0].text));
+// B1: 여러 장 끌어다 놓기(html 안 img 3개, data URL)
+await p.waitForTimeout(500);
+await f.evaluate(() => { const mk = (col) => { const c = document.createElement("canvas"); c.width = 40; c.height = 30; const g = c.getContext("2d"); g.fillStyle = col; g.fillRect(0, 0, 40, 30); return c.toDataURL("image/png"); };
+  const dt = new DataTransfer(); dt.setData("text/html", `<img src="${mk("#c33")}"><img src="${mk("#3c3")}"><img src="${mk("#33c")}">`);
+  const vp = document.querySelector("#vp"), rc = vp.getBoundingClientRect(); const o = { dataTransfer: dt, bubbles: true, cancelable: true, clientX: rc.left + 30, clientY: rc.top + 30 };
+  vp.dispatchEvent(new DragEvent("dragover", o)); vp.dispatchEvent(new DragEvent("drop", o)); });
+await p.waitForTimeout(1500);
+const sheet = await f.locator(".scrim .sheet").innerText().catch(() => "");
+ok("B1 여러 장이 한꺼번에 올리기 창으로", /한꺼번에 올리기/.test(sheet) && /3장 올리기/.test(sheet), JSON.stringify(sheet.slice(0, 60)));
+await f.click(".scrim #ok"); await p.waitForTimeout(2500);
+s = await st(); ok("B1 3장 저장", s.nodes.length === 4, String(s.nodes.length));
+await b.close(); console.log(out.join("\n")); process.exit(0);
