@@ -154,6 +154,13 @@ function fetchQuota(code) {
   if (arr.length >= 20) return false;
   arr.push(t); fetchHits.set(code, arr); return true;
 }
+// 기록 부담 측정 이벤트: 참여자당 1분에 120번까지(넘치면 조용히 버림)
+const burdenHits = new Map();
+function burdenQuota(code) {
+  const t = Date.now(), arr = (burdenHits.get(code) || []).filter((x) => t - x < 60_000);
+  if (arr.length >= 120) return false;
+  arr.push(t); burdenHits.set(code, arr); return true;
+}
 // 지금 기수: 연구자가 /admin/cohort로 바꾼다(기본값은 환경 변수 COHORT 또는 "기본")
 const currentCohort = () => db.prepare("SELECT value FROM settings WHERE key='current_cohort'").get()?.value || process.env.COHORT || "기본";
 const logEvent = (code, sid, type, payload) =>
@@ -161,7 +168,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v21.html";
+const VIEW_URI = "ui://judgment/canvas-v22.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -699,10 +706,18 @@ function mcpFor(code) {
 
   registerAppTool(server, "app_event", {
     description: "화면 조작 기록(초점 이동 등)",
-    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view"]), node_id: z.string().optional() },
+    // burden: 기록 부담 측정(DR-012). 창을 연 시간, 출처를 누른 횟수, 결과(기록/닫음)를 남긴다. 화면·AI 사용량에는 영향 없음.
+    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view", "burden"]), node_id: z.string().optional(),
+      act: z.enum(["upload", "batch", "source_fix", "name", "criterion", "reason", "judge", "judge_request"]).optional(),
+      outcome: z.enum(["ok", "cancel", "saved", "closed", "judged", "dismissed"]).optional(),
+      ms: z.number().int().min(0).max(86_400_000).optional(), n: z.number().int().min(0).max(10_000).optional(),
+      count: z.number().int().min(0).max(100_000).optional(), via: z.string().max(24).optional(), changed: z.boolean().optional() },
     _meta: appOnly,
-  }, async ({ type, node_id }) => {
-    logEvent(code, currentSession(code)?.id, type, node_id ? { node_id } : {});
+  }, async ({ type, node_id, act, outcome, ms, n, count, via, changed }) => {
+    if (type === "burden" && !act) throw new Error("act가 필요해요");
+    if (type === "burden" && !burdenQuota(code)) return { content: [{ type: "text", text: "ok" }] };
+    const extra = type === "burden" ? Object.fromEntries(Object.entries({ act, outcome, ms, n, count, via, changed }).filter(([, v]) => v !== undefined)) : {};
+    logEvent(code, currentSession(code)?.id, type, { ...(node_id ? { node_id } : {}), ...extra });
     return { content: [{ type: "text", text: "ok" }], structuredContent: { q6: Q6_TEXT } };
   });
 

@@ -31,6 +31,28 @@ function applyTheme(t) {
 sysDark?.addEventListener?.("change", () => { if (!hostTheme) applyTheme(); });
 applyTheme(new URLSearchParams(location.search).get("theme"));
 
+// ---------- 기록 부담 측정(DR-012) ----------
+// 창을 연 시각부터 닫을 때까지 걸린 시간, 출처를 누른 횟수, 기록했는지 그냥 닫았는지를 남긴다.
+// 서버로만 가고 AI에게는 전하지 않는다(사용량 없음). 실패해도 화면 동작에는 영향 없음.
+function track(act, extra = {}) {
+  const t0 = performance.now(); let n = 0, sent = false;
+  return {
+    tick() { n++; },
+    done(outcome, more = {}) {
+      if (sent) return; sent = true;
+      call("app_event", { type: "burden", act, outcome, ms: Math.round(performance.now() - t0), n, ...extra, ...more }).catch(() => {});
+    },
+  };
+}
+const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
+let selSince = { id: null, t: 0 }; // 패널에서 이미지를 연 시각(판단까지 걸린 시간)
+let judgeReq = null; // AI가 연 판단 창: 판단으로 끝났는지, 그냥 넘어갔는지
+function noteSel() {
+  if (sel === selSince.id) return;
+  if (judgeReq && judgeCtx && selSince.id === judgeCtx.target) { judgeReq.done("dismissed"); judgeReq = null; judgeCtx = null; }
+  selSince = { id: sel, t: performance.now() };
+}
+
 // ---------- 서버 호출 ----------
 // 서버 오류를 학생용 문구로 바꾼다. 연결·형식 문제는 학생 잘못이 아니므로 화면에 안내를 고정하고 AI에게도 알린다.
 const RESTART = "새 대화에서 '판단 기록으로 탐색을 시작할게요'를 보내 다시 시작해 주세요.";
@@ -167,6 +189,7 @@ function groupHtml(g, p) {
 function render() {
   const pane = root.querySelector(".panel"), keep = pane && pane.dataset.for === String(sel) ? pane.scrollTop : null;
   const winY = window.scrollY;
+  noteSel();
   renderInner();
   const np = root.querySelector(".panel");
   if (np) { np.dataset.for = String(sel); if (keep != null) np.scrollTop = keep; }
@@ -488,10 +511,11 @@ function bind() {
       <label class="f">이 이미지를 뭐라고 부를까요? <span class="mut" style="font-weight:400">· 비워 두면 알파벳으로만 불러요</span><input type="text" id="nm" maxlength="40" value="${esc(nd.name ?? "")}"></label>
       <div class="row"><button class="primary" id="ok">저장</button><button class="sec" id="cancel">취소</button></div></div>`;
     document.body.appendChild(scrim); scrim.querySelector("#nm").focus();
-    scrim.querySelector("#cancel").onclick = () => scrim.remove();
+    const tr = track("name", { via: nd.name ? "rename" : "first" });
+    scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("closed"); };
     scrim.querySelector("#ok").onclick = async () => {
       try { S = await call("app_set_node_name", { node_id: nd.id, name: scrim.querySelector("#nm").value }); } catch (e) { return toast(e.message); }
-      scrim.remove(); render();
+      scrim.remove(); tr.done("saved"); render();
     };
   });
   act("zin", () => setScale(scale + 0.1));
@@ -537,8 +561,12 @@ function bind() {
       if (nd.judgment?.label === label) return;
       panel.querySelectorAll("[data-label]").forEach((x) => (x.disabled = true));
       const pu = pendingUtt(nd.id).at(-1);
+      const had = !!nd.judgment, viaAi = !!(judgeCtx && judgeCtx.target === nd.id);
       try { S = await call("app_set_judgment", { node_id: nd.id, label, ...(pu ? { utterance_id: pu.id } : {}) }); }
       catch (e) { panel.querySelectorAll("[data-label]").forEach((x) => (x.disabled = false)); return toast(e.message); }
+      call("app_event", { type: "burden", act: "judge", outcome: "judged", node_id: nd.id, ms: Math.round(performance.now() - selSince.t),
+        via: viaAi ? "ai_window" : pu ? "utterance" : "panel", changed: had }).catch(() => {});
+      if (viaAi && judgeReq) { judgeReq.done("judged"); judgeReq = null; }
       judgeCtx = null;
       const j = nodeById(nd.id).judgment;
       const msg = `${tagOf(nd)}: 학생이 '${label}'(으)로 기록.${pu ? ` (대화에서 한 말: "${pu.words}")` : ""}`;
@@ -551,18 +579,22 @@ function bind() {
       });
     }));
     const rs = panel.querySelector("#reason"), rst = panel.querySelector("#rsave");
-    let saved = rs?.value ?? "", told = saved, timer = null;
+    let saved = rs?.value ?? "", told = saved, timer = null, rStart = null, rSaves = 0;
     const saveReason = async (tell) => {
       clearTimeout(timer); if (!rs) return;
       if (rs.value !== saved) {
         const v = rs.value; if (rst) rst.textContent = "저장 중…";
-        try { S = await call("app_update_judgment", { judgment_id: jid(), reason: v }); saved = v; if (rst) rst.textContent = "저장됨"; }
+        try { S = await call("app_update_judgment", { judgment_id: jid(), reason: v }); saved = v; rSaves++; if (rst) rst.textContent = "저장됨"; }
         catch (e) { if (rst) rst.textContent = "저장 안 됨"; return toast(e.message); }
+      }
+      if (tell && rStart != null) {
+        call("app_event", { type: "burden", act: "reason", outcome: "saved", node_id: sel, ms: Math.round(performance.now() - rStart), n: rSaves, count: saved.trim().length }).catch(() => {});
+        rStart = null; rSaves = 0;
       }
       if (tell && told !== saved) { told = saved; const nd = nodeById(sel); await tellModel(`${summary()}\n학생이 ${nd.letter} 판단에 이유를 적었습니다: "${saved.trim()}"`); }
     };
     if (rs) {
-      rs.oninput = () => { if (rst) rst.textContent = "입력 중…"; clearTimeout(timer); timer = setTimeout(() => saveReason(false), 900); };
+      rs.oninput = () => { if (rStart == null) rStart = performance.now(); if (rst) rst.textContent = "입력 중…"; clearTimeout(timer); timer = setTimeout(() => saveReason(false), 900); };
       // 칸을 벗어나면 저장 후 다시 그려서 아래 판단 이력의 '이유 미기록'도 바로 바뀌게 한다
       rs.onchange = async () => { await saveReason(true); if (!panel.contains(document.activeElement) || document.activeElement !== rs) render(); };
     }
@@ -785,21 +817,23 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
       <p class="mut" style="margin-top:6px" id="srcHint"></p></div>
     <div class="row"><button class="primary" id="ok">올리기</button><button class="sec" id="cancel">취소</button></div></div>`;
   document.body.appendChild(scrim); // root 밖에 붙여야 화면을 다시 그려도 창이 닫히지 않는다
+  const preset0 = new Set(chosen);
+  const tr = track("upload", { via: pr ? "prompt" : auto ? "drop_on" : source ? "web" : "plain" });
   const hint = () => (scrim.querySelector("#srcHint").textContent = chosen.size ? `출처: ${[...chosen].map((c) => nodeById(c).letter).join(" + ")}` : "아무것도 고르지 않으면 처음 시작(새 갈래)으로 올라가요.");
   hint();
   let touched = !auto;
   scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => {
-    const k = b.dataset.src;
+    const k = b.dataset.src; tr.tick();
     if (!touched) { touched = true; if (!chosen.has(k)) { chosen.clear(); chosen.add(k); } } // 미리 고른 것: 다른 것을 누르면 바꾸고, 같은 것을 누르면 확인
     else chosen.has(k) ? chosen.delete(k) : chosen.add(k);
     scrim.querySelectorAll("[data-src]").forEach((x) => x.setAttribute("aria-pressed", chosen.has(x.dataset.src))); hint();
   }));
-  scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
+  scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("cancel"); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
   scrim.querySelector("#ok").onclick = async (e) => {
     e.target.disabled = true;
     try { S = await call("app_add_node", { image: data, thumb, parents: [...chosen], origin, ...(source ? { source } : {}), ...(promptId ? { prompt_id: promptId } : {}) }); }
     catch (err) { e.target.disabled = false; return toast(err.message); }
-    scrim.remove();
+    scrim.remove(); tr.done("ok", { count: 1, changed: !sameSet(chosen, preset0) });
     const nd = S.nodes.at(-1); sel = nd.id;
     await tellModel(`${summary()}\n학생이 ${tagOf(nd)}를 올렸습니다${nd.parents.length ? ` (출처: ${nd.parents.map((p) => nodeById(p)?.letter).join("+")})` : ""}.`);
     render();
@@ -823,6 +857,8 @@ async function openBatch(files, preset, origin, dropOn = false) {
   const chosen = new Set(preset.filter((p) => nodeById(p)));
   let touched = !!pr, gid = null, name = pr ? `${pr.label} 결과` : ""; // 프롬프트 카드의 바탕 이미지는 학생이 고른 것과 같게 본다
   const base = S.nodes.length;
+  const preset0 = new Set(chosen);
+  const tr = track("batch", { via: pr ? "prompt" : dropOn ? "drop_on" : files.some((f) => f.source) ? "web" : "plain" });
   const letterAt = (n) => { let s = ""; n += 1; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
   const lettersOf = (set) => [...set].map((c) => nodeById(c)?.letter).filter(Boolean).join(" + ");
   const draw = () => {
@@ -846,12 +882,12 @@ async function openBatch(files, preset, origin, dropOn = false) {
       it.on = !it.on; draw();
     }));
     scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => {
-      const id = b.dataset.src;
+      const id = b.dataset.src; tr.tick();
       if (!touched && chosen.size) { if (!chosen.has(id)) { chosen.clear(); chosen.add(id); } } // 미리 고른 것: 바꾸기 또는 확인
       else chosen.has(id) ? chosen.delete(id) : chosen.add(id);
       touched = true; draw();
     }));
-    scrim.querySelector("#cancel").onclick = () => { scrim.remove(); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
+    scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("cancel"); call("app_event", { type: "upload_cancel" }).catch(() => {}); };
     scrim.querySelector("#ok").onclick = () => upload(list.filter((x) => x.on));
   };
   const upload = async (todo) => {
@@ -877,6 +913,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
   const finish = async () => {
     scrim.remove();
     const g = groupItems().find((x) => x.id === gid);
+    tr.done(g ? "ok" : "cancel", { count: g?.members.length ?? 0, changed: !sameSet(chosen, preset0) });
     if (g) await tellModel(`${summary()}\n학생이 ${g.letter}로 이미지 ${g.members.length}장(${g.members.map((m) => nodeById(m)?.letter).join(", ")})을 한꺼번에 올렸습니다.`);
     render();
   };
@@ -885,8 +922,9 @@ async function openBatch(files, preset, origin, dropOn = false) {
 
 function openGroup(g) {
   if (!g) return;
-  const members = new Set(g.members), chosen = new Set(g.parents);
+  const members = new Set(g.members), chosen = new Set(g.parents), parents0 = new Set(g.parents);
   let name = g.name ?? "";
+  const tr = track("source_fix", { via: g.parents_auto ? "auto" : "student" });
   const scrim = document.createElement("div"); scrim.className = "scrim";
   const draw = () => {
     scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="${esc(g.letter)}"><h2>${esc(g.letter)}</h2>
@@ -896,11 +934,11 @@ function openGroup(g) {
         <div class="srcs" style="margin-top:8px">${sourceChoices(new Set([g.id, ...members])).map((s) => `<button type="button" class="src" data-src="${s.id}" aria-pressed="${chosen.has(s.id)}">${s.image_url ? `<img src="${esc(s.image_url)}" alt="">` : ""}${esc(tagOf(s))}</button>`).join("")}</div></div>
       <div class="row"><button class="primary" id="ok">확인</button><button class="sec" id="cancel">닫기</button></div></div>`;
     scrim.querySelector("#gn").oninput = (e) => (name = e.target.value);
-    scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => { const id = b.dataset.src; chosen.has(id) ? chosen.delete(id) : chosen.add(id); draw(); }));
-    scrim.querySelector("#cancel").onclick = () => scrim.remove();
+    scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => { const id = b.dataset.src; tr.tick(); chosen.has(id) ? chosen.delete(id) : chosen.add(id); draw(); }));
+    scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("closed"); };
     scrim.querySelector("#ok").onclick = async () => {
       try { S = await call("app_set_group", { group_id: g.id, parents: [...chosen], name }); } catch (e) { return toast(e.message); }
-      scrim.remove(); await tellModel(`${summary()}\n학생이 ${g.letter}의 출처를 확인했습니다.`); render();
+      scrim.remove(); tr.done("saved", { changed: !sameSet(chosen, parents0) }); await tellModel(`${summary()}\n학생이 ${g.letter}의 출처를 확인했습니다.`); render();
     };
   };
   document.body.appendChild(scrim); draw();
@@ -932,6 +970,8 @@ function openCriterion(proposal, words, fromCluster, saidRank) {
     <div class="row"><button class="primary" id="ok" disabled>기록</button><button class="sec" id="cancel">닫기</button></div></div>`;
   document.body.appendChild(scrim); // root 밖에 붙여야 화면을 다시 그려도 창이 닫히지 않는다
   const ok = scrim.querySelector("#ok"), ct = scrim.querySelector("#ct"), cc = scrim.querySelector("#cc");
+  const tr = track("criterion", { via: proposal ? "proposal" : fromCluster != null ? "cluster" : words ? "ai" : "student" });
+  [ct, cc].forEach((el) => el.addEventListener("input", () => tr.tick(), { once: true }));
   const concept0 = cc.value.trim(), conceptChanged = () => cc.value.trim() && cc.value.trim() !== concept0;
   const upd = () => (ok.disabled = !((change && ct.value.trim()) || conceptChanged()));
   cc.oninput = upd;
@@ -943,7 +983,7 @@ function openCriterion(proposal, words, fromCluster, saidRank) {
     rank = +b.dataset.rk; scrim.querySelectorAll("[data-rk]").forEach((x) => x.setAttribute("aria-pressed", x === b));
     scrim.querySelector("#ctl").textContent = `지금의 ${rank}순위 기준`; ct.value = textFor(rank); upd();
   }));
-  scrim.querySelector("#cancel").onclick = () => scrim.remove();
+  scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("closed"); };
   ok.onclick = async () => {
     ok.disabled = true;
     const done = [];
@@ -951,7 +991,7 @@ function openCriterion(proposal, words, fromCluster, saidRank) {
       if (conceptChanged()) { S = await call("app_save_concept", { text: cc.value }); done.push("디자인 콘셉트를 고쳤습니다"); }
       if (change && ct.value.trim()) { S = await call("app_save_criterion", { change_type: change, text: ct.value, rank, proposal_id: proposal?.id }); done.push(`${rank}순위 기준 변화를 '${change}'(으)로 기록했습니다`); }
     } catch (e) { ok.disabled = false; return toast(e.message); }
-    scrim.remove();
+    scrim.remove(); tr.done("saved", { count: done.length, changed: conceptChanged() });
     await tellModel(`${summary()}\n학생이 ${done.join(", ")}.`);
     toast(done.length > 1 ? "콘셉트와 기준을 기록했어요" : conceptChanged() ? "콘셉트를 기록했어요" : "기준을 기록했어요"); render();
   };
@@ -985,7 +1025,7 @@ if (demo) {
     mode = sc.mode === "start" ? "start" : sc.mode === "wrap" ? "wrap" : "canvas";
     // 새로고침하면 호스트가 처음 결과(시작 화면)를 다시 보낸다. 그 뒤에 이미 시작한 탐색이 있으면 캔버스를 연다(U1).
     if (mode === "start" && S?.session && sc.issued_at && S.session.created_at > sc.issued_at) mode = "canvas";
-    if (sc.mode === "judge" && sc.target) { sel = sc.target; judgeCtx = { target: sc.target, why: sc.why, words: sc.student_words }; }
+    if (sc.mode === "judge" && sc.target) { sel = sc.target; judgeCtx = { target: sc.target, why: sc.why, words: sc.student_words }; judgeReq = track("judge_request", { node_id: sc.target }); selSince = { id: sel, t: performance.now() }; }
     render();
     if (sc.mode === "criterion") openCriterion(null, sc.student_words, undefined, sc.rank);
   };
