@@ -20,6 +20,17 @@ let app = null, S = null, mode = "canvas", q6 = "";
 let picking = false, picked = new Set(), showCluster = null; // 학생 묶음: 고르기 모드, 고른 이미지, 강조 중인 묶음
 let showMore = false, sel = null, scale = 1, toastTimer = null, hostMode = "inline", avail = [], judgeCtx = null;
 
+// ---------- 테마 ----------
+// Claude(호스트)가 알려 준 테마를 따른다. 알려 주지 않으면 기기 설정(prefers-color-scheme)을 따른다.
+let hostTheme = null;
+const sysDark = window.matchMedia?.("(prefers-color-scheme: dark)");
+function applyTheme(t) {
+  if (t === "light" || t === "dark") hostTheme = t;
+  document.documentElement.dataset.theme = hostTheme || (sysDark?.matches ? "dark" : "light");
+}
+sysDark?.addEventListener?.("change", () => { if (!hostTheme) applyTheme(); });
+applyTheme(new URLSearchParams(location.search).get("theme"));
+
 // ---------- 서버 호출 ----------
 // 서버 오류를 학생용 문구로 바꾼다. 연결·형식 문제는 학생 잘못이 아니므로 화면에 안내를 고정하고 AI에게도 알린다.
 const RESTART = "새 대화에서 '판단 기록으로 탐색을 시작할게요'를 보내 다시 시작해 주세요.";
@@ -200,7 +211,7 @@ function renderInner() {
         ${groupItems().map((g) => groupHtml(g, pos[g.id])).join("")}
         ${items().map((nd) => nodeHtml(nd, pos[nd.id], focus)).join("")}
       </div></div>
-      ${n || nm ? "" : `<div class="empty"><div><b style="color:#111">첫 이미지를 올려 주세요</b>AI로 만든 이미지를 저장해서 여기에 끌어다 놓거나, 위의 [이미지 올리기]를 눌러요.</div></div>`}
+      ${n || nm ? "" : `<div class="empty"><div><b style="color:var(--ink)">첫 이미지를 올려 주세요</b>AI로 만든 이미지를 저장해서 여기에 끌어다 놓거나, 위의 [이미지 올리기]를 눌러요.</div></div>`}
     </div>
     ${sel && nodeById(sel) ? (nodeById(sel).kind === "idea" ? ideaPanelHtml(nodeById(sel)) : panelHtml(nodeById(sel)))
       : showCluster && clusterItems().some((c) => c.id === showCluster) ? clusterPanelHtml(clusterItems().find((c) => c.id === showCluster)) : ""}
@@ -234,7 +245,7 @@ function panelHtml(nd) {
   const grp = groupItems().find((g) => g.members.includes(nd.id));
   const from = (grp ? grp.parents : nd.parents).map((p) => nodeById(p)).filter(Boolean);
   return `<aside class="panel" aria-label="${esc(tagOf(nd))}">
-    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:#111;color:#fff;font-size:13px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
+    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:var(--ink);color:var(--paper);font-size:13px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
       <button class="close" data-act="close" aria-label="닫기">×</button></h2>
     ${judgeCtx && judgeCtx.target === nd.id ? `<p class="note">대화에서${judgeCtx.why ? ` (${esc(judgeCtx.why)})` : ""}${judgeCtx.words ? `: "${esc(judgeCtx.words)}"` : ""} — 판단을 직접 골라 주세요.</p>` : ""}
     ${pendingUtt(nd.id).map((u) => `<div class="note">대화에서 이렇게 말했어요: "${esc(u.words)}"<br><span class="mut">AI가 '${esc(nd.letter)} 이미지 전체에 대한 ${esc(u.kind)}'로 분류했어요. 맞으면 아래에서 판단을 골라 기록해 주세요.</span>
@@ -247,9 +258,9 @@ function panelHtml(nd) {
       <button class="sec" data-act="child">여기서 이어서 올리기</button></div>
     ${judgeBlock(nd)}
     ${uttOf(nd.id).length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${uttOf(nd.id).map((u) =>
-      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.status === "supplement" ? " · 캔버스 판단에 덧붙음" : ""}${u.confirmed_label ? ` → <b style="color:#111">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
+      `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.status === "supplement" ? " · 캔버스 판단에 덧붙음" : ""}${u.confirmed_label ? ` → <b style="color:var(--ink)">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
-      `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:#111">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
+      `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:var(--ink)">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
 }
 
@@ -312,7 +323,7 @@ function ideaPanelHtml(i) {
   const pending = i.status === "proposed", sum = i.memo === "summary";
   const rel = new Set(i.related); if (i.about === "concept") rel.add("concept");
   return `<aside class="panel" aria-label="${esc(i.letter)}">
-    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;padding:0 6px;height:24px;border-radius:5px;background:#111;color:#fff;font-size:12px">${esc(i.letter)}</span>${sum ? "대화 정리" : "아이디어 메모"}
+    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;padding:0 6px;height:24px;border-radius:5px;background:var(--ink);color:var(--paper);font-size:12px">${esc(i.letter)}</span>${sum ? "대화 정리" : "아이디어 메모"}
       <button class="close" data-act="close" aria-label="닫기">×</button></h2>
     ${pending ? `<p class="note">${sum ? "대화에서 AI가 정리한 내용이에요. 내 생각과 맞게 고쳐서 남기거나, 아니면 지워 주세요." : "대화에서 AI가 옮겨 적은 말이에요. 내 생각과 맞게 고쳐서 남기거나, 아니면 지워 주세요."}</p>
       <label class="f">${sum ? "정리" : "메모"}<textarea id="itext" rows="4">${esc(i.text_relayed)}</textarea></label>
@@ -363,7 +374,7 @@ function askClusterName(members) {
 function groups(memos) {
   const line = (i) => `<li><button class="ghost" data-go="${i.id}">${esc(i.letter)}</button> ${esc(i.text)}${i.status === "proposed"
     ? ` <span class="mut">(확인 전)</span> <button class="sec mini" data-keep="${i.id}">남기기</button> <button class="ghost" data-drop="${i.id}">지우기</button>` : ""}</li>`;
-  const sec = (title, arr) => arr.length ? `<p class="mut" style="font-weight:700;margin-top:8px">${title}</p><ul class="hist" style="font-size:14px;color:#111">${arr.map(line).join("")}</ul>` : "";
+  const sec = (title, arr) => arr.length ? `<p class="mut" style="font-weight:700;margin-top:8px">${title}</p><ul class="hist" style="font-size:14px;color:var(--ink)">${arr.map(line).join("")}</ul>` : "";
   return sec("콘셉트", memos.filter((i) => i.about === "concept"))
     + S.nodes.map((n) => sec(esc(tagOf(n)), memos.filter((i) => i.related.includes(n.id)))).join("")
     + sec("연결 없음", memos.filter((i) => i.about !== "concept" && !i.related.some((r) => S.nodes.some((n) => n.id === r))));
@@ -978,9 +989,9 @@ if (demo) {
     render();
     if (sc.mode === "criterion") openCriterion(null, sc.student_words, undefined, sc.rank);
   };
-  app.onhostcontextchanged = (ctx) => { if (ctx?.displayMode) hostMode = ctx.displayMode; if (ctx?.availableDisplayModes) avail = ctx.availableDisplayModes; if (S) render(); };
+  app.onhostcontextchanged = (ctx) => { if (ctx?.theme) applyTheme(ctx.theme); if (ctx?.displayMode) hostMode = ctx.displayMode; if (ctx?.availableDisplayModes) avail = ctx.availableDisplayModes; if (S) render(); };
   app.connect().then(async () => {
-    const ctx = app.getHostContext?.(); hostMode = ctx?.displayMode || hostMode; avail = ctx?.availableDisplayModes || [];
+    const ctx = app.getHostContext?.(); applyTheme(ctx?.theme); hostMode = ctx?.displayMode || hostMode; avail = ctx?.availableDisplayModes || [];
     try { q6 = (await call("app_config")).q6 || ""; } catch {}
     if (!S && !gotResult) { try { S = await call("app_get_state"); if (!gotResult) render(); } catch { root.innerHTML = `<p class="mut" style="padding:16px">불러오는 중…</p>`; } }
     setInterval(refresh, 10000);
