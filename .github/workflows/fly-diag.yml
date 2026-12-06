@@ -1,0 +1,23 @@
+name: Fly diag (counts only)
+# 공개 저장소라 로그가 공개된다: 이메일·참여 코드는 출력하지 않고 개수·시각만 출력한다.
+on: workflow_dispatch
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 참여자·탐색 개수와 시각
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          curl -sf -H "Authorization: Bearer $ADMIN_KEY" https://judgment-recorder-3.fly.dev/admin/export -o ex.json || { echo "내려받기 실패"; exit 1; }
+          jq -r '
+            (.participants|map(.code)) as $codes |
+            "participants=\($codes|length) sessions=\(.sessions|length) nodes=\(.nodes|length)",
+            (.sessions|sort_by(.created_at)[] | . as $s |
+              "session P\($codes|index($s.code)) created=\($s.created_at) cohort=\($s.cohort // "-")")
+          ' ex.json
+          echo "--- 노드 수(탐색 순서대로)"
+          jq -r '(.sessions|sort_by(.created_at)|map(.id)) as $ids | .nodes|group_by(.session_id)[]|"\($ids|index(.[0].session_id)): \(length)"' ex.json
+          echo "--- 로그인 계정 수(이메일 없이)"
+          curl -sf -H "Authorization: Bearer $ADMIN_KEY" https://judgment-recorder-3.fly.dev/admin/identities -o id.json
+          jq -r --slurpfile ex ex.json '($ex[0].participants|map(.code)) as $codes | .[] | "identity provider=\(.provider) -> P\($codes|index(.code)) created=\(.created_at)"' id.json
