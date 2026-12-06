@@ -1,6 +1,9 @@
 name: Fly diag (counts only)
 # 공개 저장소라 로그가 공개된다: 이메일·참여 코드는 출력하지 않고 개수·시각만 출력한다.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [diag-run]
 jobs:
   diag:
     runs-on: ubuntu-latest
