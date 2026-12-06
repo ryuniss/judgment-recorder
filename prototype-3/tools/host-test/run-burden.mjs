@@ -9,7 +9,7 @@ const img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzA
 for (let i = 0; i < 2; i++) await t("app_add_node", { image: img, parents: [], origin: "버튼" });
 const tr = await t("open_canvas", {});
 const uri = (await c.listTools()).tools.find((x) => x.name === "open_canvas")._meta.ui.resourceUri;
-ok("화면 주소 v22", uri.includes("v22"), uri);
+ok("화면 주소 v22", uri.includes("v23"), uri);
 const html = (await c.readResource({ uri })).contents[0].text;
 const b = await pw.chromium.launch(); const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
 p.on("pageerror", (e) => out.push("PAGEERR " + e.message));

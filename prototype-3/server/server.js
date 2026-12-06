@@ -45,6 +45,7 @@ for (const sql of ["ALTER TABLE criteria ADD COLUMN rank INTEGER NOT NULL DEFAUL
   "ALTER TABLE node_judgments ADD COLUMN entry TEXT", "ALTER TABLE node_judgments ADD COLUMN entry_at TEXT",
   "ALTER TABLE utterances ADD COLUMN node_ids TEXT",
   "ALTER TABLE sessions ADD COLUMN cohort TEXT",
+  "ALTER TABLE sessions ADD COLUMN view_state TEXT",
   "ALTER TABLE nodes ADD COLUMN prompt_id TEXT", // 프롬프트 카드에서 올린 결과
  // 비교·중복 판단이 가리키는 이미지들
   "ALTER TABLE nodes ADD COLUMN source_url TEXT", "ALTER TABLE nodes ADD COLUMN source_page TEXT", "ALTER TABLE nodes ADD COLUMN source_host TEXT", "ALTER TABLE nodes ADD COLUMN source_via TEXT"]) { try { db.exec(sql); } catch { /* 이미 있음 */ } }
@@ -74,6 +75,13 @@ function currentSession(code) {
 }
 const letterFor = (n) => { let s = ""; n += 1; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
 
+// 로그인한 계정을 가려서 보여 준다(다른 Google 계정으로 들어와 지난 탐색이 안 보이는 경우를 학생이 알아차리게, F-004)
+function maskedAccount(code) {
+  const e = db.prepare("SELECT email FROM identities WHERE code=? ORDER BY created_at LIMIT 1").get(code)?.email;
+  if (!e || !e.includes("@")) return null;
+  const [u, d] = e.split("@");
+  return `${u.slice(0, 2)}${"*".repeat(Math.max(1, Math.min(u.length - 2, 4)))}@${d}`;
+}
 function state(code, { rawLimit = 12 } = {}) {
   const session = currentSession(code);
   const sid = session?.id ?? "";
@@ -102,7 +110,14 @@ function state(code, { rawLimit = 12 } = {}) {
   const utterances = db.prepare("SELECT * FROM utterances WHERE session_id=? AND status!='dismissed' ORDER BY num").all(sid)
     .map((u) => ({ ...u, node_ids: JSON.parse(u.node_ids || "[]") }));
   const concepts = db.prepare("SELECT text, created_at FROM concepts WHERE session_id=? ORDER BY created_at").all(sid);
-  return { session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, prompts, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
+  // 마지막으로 학생이 캔버스에서 무언가 한 시각: 이보다 먼저 낸 기준 창·판단 창 요청은 다시 열지 않는다(F-004)
+  const lastAct = sid ? db.prepare(`SELECT MAX(t) AS t FROM (
+    SELECT MAX(created_at) AS t FROM events WHERE session_id=? AND type IN ('burden','upload_cancel','zoom_fit','wrap_view','node_rename','group_parents','move','judgment_detail','judgment_undo','cluster_create','cluster_delete','cluster_members','cluster_rename','reset_positions','web_fetch','node_parents')
+    UNION ALL SELECT MAX(created_at) FROM node_judgments WHERE session_id=?
+    UNION ALL SELECT MAX(created_at) FROM criteria WHERE session_id=? AND status<>'proposed'
+    UNION ALL SELECT MAX(created_at) FROM nodes WHERE session_id=?)`).get(sid, sid, sid, sid)?.t ?? null : null;
+  let view = null; try { view = session?.view_state ? JSON.parse(session.view_state) : null; } catch {}
+  return { account: maskedAccount(code), last_act_at: lastAct, view, session, criteria, nodes, ideas, groups, clusters, positions, concepts, utterances, prompts, concept: concepts.at(-1)?.text ?? session?.intent ?? null,
     current_criterion: criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === 1).at(-1) || null,
     current_criteria: [1, 2, 3].map((r) => criteria.filter((c) => c.status === "confirmed" && (c.rank ?? 1) === r).at(-1)).filter((c) => c && c.text),
     proposal: criteria.filter((c) => c.status === "proposed").at(0) || null, // 오래된 것부터 하나씩 보여 준다
@@ -168,7 +183,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v22.html";
+const VIEW_URI = "ui://judgment/canvas-v23.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -232,7 +247,7 @@ function mcpFor(code) {
     logEvent(code, s.session?.id, "open_criterion", { student_words: student_words ?? null });
     if (!s.session) return { content: [{ type: "text", text: "아직 처음 기준이 없어 시작 화면을 열었습니다. 학생이 직접 적을 때까지 기다리세요." }], structuredContent: { mode: "start" } };
     return { content: [{ type: "text", text: "기준 기록 창을 열었습니다. 학생이 변화 종류와 새 기준을 직접 적을 때까지 기준을 대신 정하거나 제안하지 마세요." }],
-      structuredContent: { mode: "criterion", student_words: student_words ?? null, rank: rank ?? null } };
+      structuredContent: { mode: "criterion", student_words: student_words ?? null, rank: rank ?? null, issued_at: now() } };
   });
 
   const findNode = (sid, letter) => db.prepare("SELECT id, letter FROM nodes WHERE session_id=? AND upper(letter)=upper(?)").get(sid, String(letter || "").trim());
@@ -332,7 +347,7 @@ function mcpFor(code) {
     if (!n) return { content: [{ type: "text", text: `캔버스에 ${letter}가 없습니다. 학생에게 그 결과를 먼저 캔버스에 올려 달라고만 안내하세요.` }], structuredContent: { mode: "canvas" } };
     logEvent(code, s.id, "focus", { node_id: n.id });
     return { content: [{ type: "text", text: `${n.letter}의 판단 창을 열었습니다. 학생이 직접 고를 때까지 판단을 제안하거나 평가하지 마세요.` }],
-      structuredContent: { mode: "judge", target: n.id, student_words: student_words ?? null, why } };
+      structuredContent: { mode: "judge", target: n.id, student_words: student_words ?? null, why, issued_at: now() } };
   });
 
   registerAppTool(server, "end_session", {
@@ -422,6 +437,15 @@ function mcpFor(code) {
   // ----- 화면(app)만 부르는 도구: 학생 입력을 고치지 않고 저장 -----
   registerAppTool(server, "app_get_state", { description: "화면 갱신용", inputSchema: {}, _meta: appOnly },
     async () => ok("ok"));
+
+  // 보던 자리(배율·스크롤·열린 이미지)를 저장해 두고, 호스트가 화면을 다시 띄워도 그 자리로 돌아간다(F-004)
+  registerAppTool(server, "app_save_view", { description: "보던 자리 저장",
+    inputSchema: { scale: z.number().min(0.1).max(3), sl: z.number().int().min(0).max(200_000), st: z.number().int().min(0).max(200_000), sel: z.string().max(40).nullable() },
+    _meta: appOnly }, async (v) => {
+    const s = currentSession(code); if (!s) return { content: [{ type: "text", text: "ok" }] };
+    db.prepare("UPDATE sessions SET view_state=? WHERE id=?").run(JSON.stringify(v), s.id);
+    return { content: [{ type: "text", text: "ok" }] };
+  });
 
   registerAppTool(server, "app_save_session", {
     description: "학생이 적은 디자인 콘셉트와 판단 기준(1순위 필수, 2·3순위 선택) 저장",
@@ -622,6 +646,23 @@ function mcpFor(code) {
     db.prepare("INSERT INTO rounds(id,session_id,num,kind,name,parents,parents_auto,author,created_at) VALUES(?,?,?,?,?,?,?,?,?)")
       .run(gid, s.id, num, "round", (name || "").trim() || null, JSON.stringify(ps), parents_auto && ps.length ? 1 : 0, "student", now());
     return { content: [{ type: "text", text: "ok" }], structuredContent: { ...state(code), created_group: gid } };
+  });
+
+  // 이미지별 출처 고치기(F-004): 묶음 안 이미지도 자기 출처를 따로 가질 수 있다. 빈 배열 = 묶음 출처를 따름.
+  registerAppTool(server, "app_set_node_parents", {
+    description: "이미지 한 장의 출처 고치기(학생)",
+    inputSchema: { node_id: z.string(), parents: z.array(z.string()).max(12) },
+    _meta: appOnly,
+  }, async ({ node_id, parents }) => {
+    const s = currentSession(code);
+    const n = s && db.prepare("SELECT * FROM nodes WHERE id=? AND session_id=?").get(node_id, s.id);
+    if (!n) return err("이미지를 찾지 못했어요.");
+    const known = new Set([...db.prepare("SELECT id FROM nodes WHERE session_id=?").all(s.id), ...db.prepare("SELECT id FROM ideas WHERE session_id=? AND status='kept'").all(s.id),
+      ...db.prepare("SELECT id FROM rounds WHERE session_id=?").all(s.id)].map((r) => r.id));
+    const ps = [...new Set(parents)].filter((p) => known.has(p) && p !== node_id && p !== n.group_id);
+    logEvent(code, s.id, "node_parents", { node_id, group_id: n.group_id ?? null, before: JSON.parse(n.parents || "[]"), after: ps });
+    db.prepare("UPDATE nodes SET parents=? WHERE id=?").run(JSON.stringify(ps), node_id);
+    return ok("출처를 고쳤습니다.");
   });
 
   registerAppTool(server, "app_set_group", {

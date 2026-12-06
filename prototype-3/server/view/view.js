@@ -75,7 +75,12 @@ async function call(name, args = {}) {
     if (!msg || /MCP error|-32602|validation|Invalid|unknown participant|invalid_token|Unauthorized/i.test(msg)) { markBroken(msg.slice(0, 120)); throw new Error("저장하지 못했어요. " + RESTART); }
     throw new Error(msg);
   }
+  if (broken) clearBroken(); // 다시 저장되면 경고를 바로 내린다(F-004)
   return r.structuredContent;
+}
+function clearBroken() {
+  broken = false; document.querySelector(".broken")?.remove();
+  toast("다시 저장되고 있어요");
 }
 async function tellModel(text) {
   if (demo || !app) return;
@@ -110,6 +115,7 @@ const nodeById = (id) => items().find((n) => n.id === id) || groupItems().find((
 const curCrit = () => S?.current_criteria?.length ? S.current_criteria : (S?.current_criterion ? [{ ...S.current_criterion, rank: 1 }] : []);
 const tagOf = (n) => n.kind === "idea" || n.kind === "group" ? n.letter : `${n.letter}${n.name ? " " + n.name : ""}`;
 // 출처로 고를 수 있는 것: 이미지, 남긴 메모·정리, 묶음
+const itemById = (id) => nodeById(id) || ideaItems().find((i) => i.id === id) || groupItems().find((g) => g.id === id) || null;
 const sourceChoices = (exclude = new Set()) => [...S.nodes, ...ideaItems().filter((i) => i.status === "kept"), ...groupItems()].filter((x) => !exclude.has(x.id));
 
 function summary() {
@@ -189,11 +195,35 @@ function groupHtml(g, p) {
 function render() {
   const pane = root.querySelector(".panel"), keep = pane && pane.dataset.for === String(sel) ? pane.scrollTop : null;
   const winY = window.scrollY;
+  const ov = root.querySelector("#vp"), vs = ov ? [ov.scrollLeft, ov.scrollTop] : pendingVp;
   noteSel();
   renderInner();
   const np = root.querySelector(".panel");
   if (np) { np.dataset.for = String(sel); if (keep != null) np.scrollTop = keep; }
   if (keep != null) window.scrollTo(0, winY);
+  const nv = root.querySelector("#vp"); // 다시 그려도 캔버스 스크롤 위치 유지
+  if (nv && vs) { nv.scrollLeft = vs[0]; nv.scrollTop = vs[1]; if (!ov) pendingVp = null; }
+  saveViewSoon();
+}
+// ---------- 보던 자리 저장(F-004) ----------
+// 호스트가 화면을 다시 띄우면(대화 뒤 등) 배율·스크롤·열린 이미지가 처음으로 돌아가므로 서버에 저장해 둔다.
+let pendingVp = null, viewTimer = null, lastView = "";
+function saveViewSoon() {
+  if (demo || !app || mode !== "canvas" || !S?.session) return;
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(() => {
+    const vp = root.querySelector("#vp"); if (!vp) return;
+    const v = { scale, sl: Math.round(vp.scrollLeft), st: Math.round(vp.scrollTop), sel: sel ?? null };
+    const k = JSON.stringify(v); if (k === lastView) return; lastView = k;
+    app.callServerTool({ name: "app_save_view", arguments: v }).catch(() => {});
+  }, 1500);
+}
+root.addEventListener("scroll", (e) => { if (e.target?.id === "vp") saveViewSoon(); }, true);
+function restoreView() {
+  const v = S?.view; if (!v || mode !== "canvas") return;
+  if (typeof v.scale === "number") scale = Math.min(1.6, Math.max(0.3, v.scale));
+  if (v.sel && nodeById(v.sel) && !sel) sel = v.sel;
+  pendingVp = [v.sl || 0, v.st || 0];
 }
 function renderInner() {
   if (!S?.session || mode === "start") return renderStart();
@@ -209,6 +239,7 @@ function renderInner() {
       <button class="sec" data-act="crit">기준 변화 기록</button>
       <button class="ghost" data-act="wrap">오늘 정리</button>
       <button class="ghost" data-act="new">새 탐색 시작</button>
+      ${S.account ? `<span class="mut acct" title="로그인 계정">${esc(S.account)}</span>` : ""}
       ${avail.includes("fullscreen") && hostMode !== "fullscreen" ? `<button class="sec" data-act="full">크게 보기</button>` : ""}</div>
     ${showMore ? `<div class="more">${curCrit().filter((c) => (c.rank ?? 1) > 1).map((c) => `<p><span class="k">${c.rank}순위</span> ${esc(c.text)}</p>`).join("")}</div>` : ""}
     ${prop ? `<div class="prop"><span class="tag">${prop.rank ?? 1}순위 정리 제안 · 확인 전${(S.proposals?.length ?? 1) > 1 ? ` (1/${S.proposals.length})` : ""}</span><span class="t">${esc(prop.text)}</span>
@@ -226,9 +257,11 @@ function renderInner() {
   <div class="body">
     <div class="vp" id="vp">
       <div style="width:${W * scale}px;height:${H * scale}px;position:relative">
-      <div class="stage" style="width:${W}px;height:${H}px;transform:scale(${scale})">
-        <svg class="edges" width="${W}" height="${H}">${layoutItems.flatMap((c) => c.parents.filter((p) => pos[p] && pos[c.id]).map((p) => {
+      <div class="stage${scale < 0.55 ? " zs" : ""}" style="width:${W}px;height:${H}px;transform:scale(${scale})">
+        <svg class="edges" width="${W}" height="${H}">${[...layoutItems, ...items().filter((x) => x.group_id && x.parents?.length)].flatMap((c) => c.parents.filter((p) => pos[p] && pos[c.id]).map((p) => {
           const a = pos[p], b = pos[c.id], x1 = a.x + a.w, y1 = a.y + a.h / 2, x2 = b.x, y2 = b.y + Math.min(b.h / 2, 60), m = (x1 + x2) / 2;
+          if (c.group_id) { const tx = b.x + b.w / 2, ty = b.y; // 묶음 안 이미지로 가는 선은 위에서 내려와 다른 카드에 가리지 않게
+            return `<path class="${sel === c.id || sel === p ? "hot" : ""}" d="M${x1},${y1} C${tx},${y1} ${tx},${ty - 60} ${tx},${ty}"/>`; }
           return `<path class="${sel === c.id || sel === p ? "hot" : ""} ${c.kind === "group" && c.parents_auto ? "auto" : ""}" d="M${x1},${y1} C${m},${y1} ${m},${y2} ${x2},${y2}"/>`;
         })).join("")}</svg>
         ${groupItems().map((g) => groupHtml(g, pos[g.id])).join("")}
@@ -266,15 +299,17 @@ function nodeHtml(nd, p, focus) {
 function panelHtml(nd) {
   const lb = nd.judgment?.label;
   const grp = groupItems().find((g) => g.members.includes(nd.id));
-  const from = (grp ? grp.parents : nd.parents).map((p) => nodeById(p)).filter(Boolean);
+  const own = nd.parents.length > 0; // 묶음 안 이미지도 자기 출처를 따로 가질 수 있다(F-004)
+  const from = (own || !grp ? nd.parents : grp.parents).map((p) => itemById(p)).filter(Boolean);
   return `<aside class="panel" aria-label="${esc(tagOf(nd))}">
-    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border-radius:5px;background:var(--ink);color:var(--paper);font-size:13px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
+    <h2><span class="lt" style="display:inline-flex;align-items:center;justify-content:center;min-width:32px;height:32px;padding:0 6px;border-radius:6px;background:var(--ink);color:var(--paper);font-size:17px">${esc(nd.letter)}</span>${nd.name ? esc(nd.name) : ""}<button class="ghost" data-act="rename" style="font-size:12px;font-weight:400">${nd.name ? "이름 고치기" : "이름 붙이기"}</button>
       <button class="close" data-act="close" aria-label="닫기">×</button></h2>
     ${judgeCtx && judgeCtx.target === nd.id ? `<p class="note">대화에서${judgeCtx.why ? ` (${esc(judgeCtx.why)})` : ""}${judgeCtx.words ? `: "${esc(judgeCtx.words)}"` : ""} — 판단을 직접 골라 주세요.</p>` : ""}
     ${pendingUtt(nd.id).map((u) => `<div class="note">대화에서 이렇게 말했어요: "${esc(u.words)}"<br><span class="mut">AI가 '${esc(nd.letter)} 이미지 전체에 대한 ${esc(u.kind)}'로 분류했어요. 맞으면 아래에서 판단을 골라 기록해 주세요.</span>
       <div><button class="ghost" data-unot="${u.id}">이 이미지 전체에 대한 말이 아니에요</button></div></div>`).join("")}
     ${nd.image_url ? `<img class="big" src="${esc(nd.image_url)}" alt="">` : ""}
-    <p class="mut">${grp ? `${esc(grp.letter)} · ` : ""}출처: ${from.length ? from.map((f) => esc(tagOf(f))).join(" + ") : "처음 시작"}${grp?.parents_auto ? " (자동 · 확인 전)" : ""} · ${esc(nd.origin ?? "")}로 올림</p>
+    <p class="mut">${grp ? `${esc(grp.letter)} · ` : ""}출처: ${from.length ? from.map((f) => esc(tagOf(f))).join(" + ") : "처음 시작"}${grp && own ? " (이 이미지만 따로)" : grp?.parents_auto ? " (묶음 · 자동 · 확인 전)" : grp ? " (묶음 출처)" : ""} · ${esc(nd.origin ?? "")}로 올림
+      <button class="ghost" data-act="nsrc" style="font-size:12px">출처 고치기</button></p>
     ${nd.source?.host ? `<p class="mut">가져온 곳: ${nd.source.url ? `<a href="${esc(nd.source.url)}" target="_blank" rel="noopener noreferrer">${esc(nd.source.host)}</a>` : esc(nd.source.host)}</p>` : ""}
     ${clustersOf(nd.id).length ? `<p class="mut">내 묶음: ${clustersOf(nd.id).map((c) => `<button class="ghost" data-cl="${c.id}">${esc(c.label)}</button>`).join(" ")}</p>` : ""}
     <div class="row"><button class="sec" data-act="talk">대화창에 '${esc(nd.letter)}에 대해 이야기하기' 보내기</button>
@@ -283,7 +318,7 @@ function panelHtml(nd) {
     ${uttOf(nd.id).length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">대화에서 나온 판단</p><ul class="hist">${uttOf(nd.id).map((u) =>
       `<li>"${esc(u.words)}" · ${u.element ? `${esc(u.element)} · ` : ""}${esc(UT[u.target] ?? u.target)}${uttTag(u)} · ${esc(u.kind)}${u.status === "supplement" ? " · 캔버스 판단에 덧붙음" : ""}${u.confirmed_label ? ` → <b style="color:var(--ink)">${esc(u.confirmed_label)}</b>로 기록` : ""}</li>`).join("")}</ul></div>` : ""}
     ${nd.history.length ? `<div><p class="mut" style="font-weight:700;margin-bottom:4px">이 이미지의 판단 이력</p><ul class="hist">${nd.history.slice().reverse().map((h) =>
-      `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:var(--ink)">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 미기록"}</li>`).join("")}</ul></div>` : ""}
+      `<li>${esc(h.created_at.slice(5, 16).replace("T", " "))} · <b style="color:var(--ink)">${esc(h.label)}</b> · ${h.reason ? esc(h.reason) : "이유 없음"}</li>`).join("")}</ul></div>` : ""}
   </aside>`;
 }
 
@@ -394,35 +429,47 @@ function askClusterName(members) {
 }
 
 // 메모·정리를 관련 대상(콘셉트, 이미지별, 연결 없음)으로 묶어 보여 준다
+// 메모·정리는 한 번만 보여 주고, 연결된 이미지는 칩으로 붙인다(이전에는 이미지마다 반복, F-004)
 function groups(memos) {
-  const line = (i) => `<li><button class="ghost" data-go="${i.id}">${esc(i.letter)}</button> ${esc(i.text)}${i.status === "proposed"
+  const chips = (i) => [...(i.about === "concept" ? [`<span class="tg">콘셉트</span>`] : []),
+    ...i.related.map((r) => nodeById(r)).filter(Boolean).map((n) => `<button class="ghost mini" data-go="${n.id}">${esc(n.letter)}</button>`)].join(" ");
+  const line = (i) => `<li><button class="ghost" data-go="${i.id}">${esc(i.letter)}</button> ${esc(i.text)} ${chips(i)}${i.status === "proposed"
     ? ` <span class="mut">(확인 전)</span> <button class="sec mini" data-keep="${i.id}">남기기</button> <button class="ghost" data-drop="${i.id}">지우기</button>` : ""}</li>`;
-  const sec = (title, arr) => arr.length ? `<p class="mut" style="font-weight:700;margin-top:8px">${title}</p><ul class="hist" style="font-size:14px;color:var(--ink)">${arr.map(line).join("")}</ul>` : "";
-  return sec("콘셉트", memos.filter((i) => i.about === "concept"))
-    + S.nodes.map((n) => sec(esc(tagOf(n)), memos.filter((i) => i.related.includes(n.id)))).join("")
-    + sec("연결 없음", memos.filter((i) => i.about !== "concept" && !i.related.some((r) => S.nodes.some((n) => n.id === r))));
+  return `<ul class="hist" style="font-size:14px;color:var(--ink)">${memos.slice().sort((a, b) => (a.created_at ?? "").localeCompare(b.created_at ?? "")).map(line).join("")}</ul>`;
 }
 
 function renderWrap() {
-  const by = (lb) => S.nodes.filter((n) => (n.judgment?.label ?? null) === lb);
+  const heldIds = new Set((S.utterances || []).filter((u) => ["보류", "나중에 참고"].includes(u.kind) && u.status !== "not_image").flatMap((u) => [u.node_id, ...(u.node_ids || [])]).filter(Boolean));
+  const by = (lb) => S.nodes.filter((n) => (n.judgment?.label ?? null) === lb && !(lb === null && heldIds.has(n.id)));
+  const held = S.nodes.filter((n) => !n.judgment && heldIds.has(n.id));
+  const said = new Set((S.utterances || []).filter((u) => u.status === "supplement" || u.confirmed_label).map((u) => u.node_id).filter(Boolean));
   const kept = ideaItems().filter((i) => i.status === "kept"), pend = ideaItems().filter((i) => i.status === "proposed");
-  const list = (arr) => arr.length ? `<div class="srcs">${arr.map((n) => `<button type="button" class="src" data-go="${n.id}">${n.image_url ? `<img src="${esc(n.image_url)}" alt="">` : ""}${esc(tagOf(n))}</button>`).join("")}</div>` : `<p class="mut">없음</p>`;
+  const list = (arr) => arr.length ? `<div class="srcs">${arr.map((n) => `<button type="button" class="src" data-go="${n.id}">${n.image_url ? `<img src="${esc(n.image_url)}" alt="">` : ""}${esc(tagOf(n))}${said.has(n.id) ? ' <span class="mut">· 대화에서도 말함</span>' : ""}</button>`).join("")}</div>` : `<p class="mut">없음</p>`;
+  // 판단 전이 많으면 썸네일 대신 알파벳만(정리가 길어지지 않게)
+  const brief = (arr) => arr.length > 12 ? `<p>${arr.map((n) => `<button class="ghost mini" data-go="${n.id}">${esc(n.letter)}</button>`).join(" ")}</p>` : list(arr);
   const crit = S.criteria.filter((c) => c.status === "confirmed").sort((a, b) => (a.rank ?? 1) - (b.rank ?? 1) || a.created_at.localeCompare(b.created_at));
   root.innerHTML = `<div class="start" style="max-width:760px"><h1>오늘 정리</h1>
     <p><span class="mut">콘셉트</span><br>${esc(S.concept ?? S.session.intent ?? "")}</p>
     ${S.concepts?.length ? `<p class="mut">처음 콘셉트: ${esc(S.session.intent ?? "")} → ${S.concepts.length}번 고침</p>` : ""}
     <div><h2 style="font-size:14px;margin:0 0 8px">판단 기준의 변화 ${crit.some((c) => c.change_type !== "처음") ? `(${crit.filter((c) => c.change_type !== "처음").length}번 바뀜)` : "(처음 그대로)"}</h2>
       <ol class="tl">${crit.map((c) => `<li><span class="tg">${c.rank ?? 1}순위 · ${esc(c.change_type)}</span><span class="mut">${esc(c.created_at.slice(5, 16).replace("T", " "))}</span><p>${esc(c.text)}</p></li>`).join("")}</ol></div>
-    <div><h2 style="font-size:14px;margin:0 0 8px">판단 전 ${by(null).length}개 <span class="mut" style="font-weight:400">눌러서 지금 판단하거나, 그대로 두어도 돼요</span></h2>${list(by(null))}</div>
+    <div><h2 style="font-size:14px;margin:0 0 8px">판단 전 ${by(null).length}개 <span class="mut" style="font-weight:400">눌러서 지금 판단하거나, 그대로 두어도 돼요</span></h2>${brief(by(null))}</div>
+    ${held.length ? `<div><h2 style="font-size:14px;margin:0 0 8px">대화에서 보류·나중에 참고 ${held.length}개 <span class="mut" style="font-weight:400">캔버스에서는 아직 판단 전</span></h2>${list(held)}</div>` : ""}
     ${Object.keys(LABELS).map((lb) => `<div><h2 style="font-size:14px;margin:0 0 8px">${lb} ${by(lb).length}개</h2>${list(by(lb))}</div>`).join("")}
     ${["선택", "보류", "제외"].some((lb) => by(lb).length) ? `<p class="mut">이전 단어(선택·보류·제외)로 기록된 이미지: ${["선택", "보류", "제외"].map((lb) => by(lb).map((n) => `${n.letter}(${lb})`).join(" ")).join(" ")}</p>` : ""}
-    ${S.utterances?.length ? `<div><h2 style="font-size:14px;margin:0 0 8px">대화에서 나온 판단 ${S.utterances.length}개</h2><ul class="hist">${S.utterances.map((u) =>
+    ${S.utterances?.filter((u) => u.status !== "supplement").length ? `<div><h2 style="font-size:14px;margin:0 0 8px">대화에서 나온 판단 ${S.utterances.filter((u) => u.status !== "supplement").length}개 <span class="mut" style="font-weight:400">캔버스 판단과 같은 말은 위 이미지에 '대화에서도 말함'으로</span></h2><ul class="hist">${S.utterances.filter((u) => u.status !== "supplement").map((u) =>
       `<li>"${esc(u.words)}" · ${esc(UT[u.target] ?? u.target)}${u.node_id ? ` (${esc(nodeById(u.node_id)?.letter ?? "")}${u.element ? ` · ${esc(u.element)}` : ""})` : esc(uttTag(u))} · ${esc(u.kind)}${u.status === "proposed" ? " · 캔버스 확인 전" : u.confirmed_label ? ` → ${esc(u.confirmed_label)}` : ""}</li>`).join("")}</ul></div>` : ""}
     ${clusterItems().length ? `<div><h2 style="font-size:14px;margin:0 0 8px">내가 만든 묶음 ${clusterItems().length}개</h2>${clusterItems().map((c) => `<p style="margin:4px 0"><b>${esc(c.label)}</b> <span class="mut">${c.members.map((m) => nodeById(m)?.letter).filter(Boolean).join(" ")}</span></p>`).join("")}</div>` : ""}
     <div><h2 style="font-size:14px;margin:0 0 8px">메모·대화 정리 ${kept.length}개 남김${pend.length ? ` · 확인 전 ${pend.length}개` : ""}</h2>
       ${kept.length || pend.length ? groups([...kept, ...pend]) : `<p class="mut">없음</p>`}</div>
     <button class="primary" data-act="back">캔버스로 돌아가기</button></div>`;
-  root.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => { sel = b.dataset.go; mode = "canvas"; render(); }));
+  const toCanvas = async () => {
+    mode = "canvas";
+    // 대화 안에 좁게 열려 있으면 크게 보기(오른쪽 패널)로 연다(F-004)
+    if (app && hostMode === "inline" && avail.includes("fullscreen")) { try { const r = await app.requestDisplayMode({ mode: "fullscreen" }); hostMode = r?.mode || hostMode; } catch {} }
+    render();
+  };
+  root.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => { sel = b.dataset.go; toCanvas(); }));
   // 확인 전 메모·정리를 여기서 한 번에 처리(문장을 고치려면 이름을 눌러 캔버스에서)
   const resolve = (id, keep) => async () => {
     const i = ideaItems().find((x) => x.id === id);
@@ -432,7 +479,7 @@ function renderWrap() {
   };
   root.querySelectorAll("[data-keep]").forEach((b) => (b.onclick = resolve(b.dataset.keep, true)));
   root.querySelectorAll("[data-drop]").forEach((b) => (b.onclick = resolve(b.dataset.drop, false)));
-  root.querySelector('[data-act="back"]').onclick = () => { mode = "canvas"; render(); };
+  root.querySelector('[data-act="back"]').onclick = toCanvas;
 }
 
 function renderStart() {
@@ -446,7 +493,8 @@ function renderStart() {
     ${crit(1, true)}${crit(2)}${crit(3)}</div>
   <button class="primary" id="go" disabled>저장하고 캔버스 열기</button>
   ${S?.session ? `<p class="mut">지금 탐색(콘셉트: ${esc(S.session.intent ?? "-")})은 지워지지 않고 그대로 남아요. <button class="ghost" id="back">지난 탐색 이어가기</button></p>` : ""}
-  <p class="note">여기에는 내가 올린 이미지와 내가 고른 출처·판단·기준만 저장돼요. 대화는 평소처럼 ChatGPT·Claude 창에서 해요.</p></div>`;
+  <p class="note">여기에는 내가 올린 이미지와 내가 고른 출처·판단·기준만 저장돼요. 대화는 평소처럼 ChatGPT·Claude 창에서 해요.</p>
+  ${S?.account ? `<p class="mut acct">로그인 계정: ${esc(S.account)}${S?.session ? "" : " · 지난 탐색이 있는데 보이지 않으면 다른 Google 계정으로 들어온 거예요. 커넥터를 끊고 그 계정으로 다시 연결해 주세요."}</p>` : ""}</div>`;
   const $ = (q) => root.querySelector(q);
   const go = $("#go"), i = $("#intent"), c1 = $("#c1");
   i.oninput = c1.oninput = () => (go.disabled = !(i.value.trim() && c1.value.trim()));
@@ -504,6 +552,7 @@ function bind() {
   root.querySelectorAll("[data-gedit]").forEach((b) => (b.onclick = (e) => { e.stopPropagation(); openGroup(groupItems().find((g) => g.id === b.dataset.gedit)); }));
   act("upload", () => pickFile([]));
   act("child", () => pickFile([sel]));
+  act("nsrc", () => { const nd = nodeById(sel); if (nd) openNodeSource(nd); });
   act("rename", async () => {
     const nd = nodeById(sel); if (!nd) return;
     const scrim = document.createElement("div"); scrim.className = "scrim";
@@ -803,8 +852,8 @@ async function openSource(file, preset, origin, dropOn = false, source = null) {
   const promptId = uploadPrompt; uploadPrompt = null; const pr = promptId && S.prompts?.find((x) => x.id === promptId);
   let data, thumb;
   try { data = await shrink(file); thumb = await shrink(file, 768, 0.8); } catch (e) { return toast(e.message); }
-  const chosen = new Set(preset.filter((p) => nodeById(p)));
-  const auto = preset.length > 0;
+  const chosen = new Set(preset.filter((p) => sourceChoices().some((x) => x.id === p))); // 메모·묶음 위에 놓아도 칩이 눌린 상태로 보이게(F-004)
+  const auto = chosen.size > 0;
   const scrim = document.createElement("div"); scrim.className = "scrim";
   scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="이미지 올리기">
     <h2>새 이미지 ${esc(nextLetter())}</h2><img class="prev" src="${data}" alt="">
@@ -854,7 +903,7 @@ async function openBatch(files, preset, origin, dropOn = false) {
     scrim.querySelector("#prep").textContent = `이미지 준비 중… ${k + 1}/${files.length}`;
   }
   if (!list.length) { scrim.remove(); return toast("이미지를 읽지 못했어요."); }
-  const chosen = new Set(preset.filter((p) => nodeById(p)));
+  const chosen = new Set(preset.filter((p) => sourceChoices().some((x) => x.id === p))); // 메모·묶음 위에 놓아도 칩이 눌린 상태로 보이게(F-004)
   let touched = !!pr, gid = null, name = pr ? `${pr.label} 결과` : ""; // 프롬프트 카드의 바탕 이미지는 학생이 고른 것과 같게 본다
   const base = S.nodes.length;
   const preset0 = new Set(chosen);
@@ -918,6 +967,36 @@ async function openBatch(files, preset, origin, dropOn = false) {
     render();
   };
   draw();
+}
+
+// 이미지 한 장의 출처 고치기(F-004). 묶음 안 이미지는 '묶음 출처 따르기'로 되돌릴 수 있다.
+function openNodeSource(nd) {
+  const grp = groupItems().find((g) => g.members.includes(nd.id));
+  const before = new Set(nd.parents), chosen = new Set(nd.parents);
+  let q = "";
+  const tr = track("source_fix", { via: grp ? "node_in_group" : "node", node_id: nd.id });
+  const choices = () => sourceChoices(new Set([nd.id, ...(grp ? [grp.id] : [])])).slice().reverse(); // 최근 것부터
+  const scrim = document.createElement("div"); scrim.className = "scrim";
+  const draw = () => {
+    const list = choices(), shown = q ? list.filter((x) => (tagOf(x) + " " + (x.name ?? "")).toLowerCase().includes(q.toLowerCase())) : list;
+    scrim.innerHTML = `<div class="sheet" role="dialog" aria-label="${esc(nd.letter)} 출처"><h2>${esc(tagOf(nd))}는 어디서 이어졌나요?</h2>
+      ${grp ? `<p class="mut">${esc(grp.letter)} 묶음의 출처는 ${grp.parents.length ? grp.parents.map((p) => esc(tagOf(itemById(p) || { letter: "?" }))).join(" + ") : "처음 시작"}이에요. 이 이미지만 다르면 아래에서 고르세요. 아무것도 고르지 않으면 묶음 출처를 따라요.</p>` : `<p class="mut">아무것도 고르지 않으면 처음 시작(새 갈래)이에요.</p>`}
+      ${list.length > 12 ? `<input type="search" id="sq" placeholder="알파벳·이름으로 찾기" value="${esc(q)}" style="width:100%;margin:6px 0">` : ""}
+      <div class="srcs" style="margin-top:8px">${shown.map((x) => `<button type="button" class="src" data-src="${x.id}" aria-pressed="${chosen.has(x.id)}">${x.image_url ? `<img src="${esc(x.image_url)}" alt="">` : ""}${esc(tagOf(x))}</button>`).join("") || `<span class="mut">찾는 이미지가 없어요.</span>`}</div>
+      <p class="mut" style="margin-top:6px">${chosen.size ? `고른 출처: ${[...chosen].map((c) => esc(itemById(c)?.letter ?? "?")).join(" + ")}` : grp ? "묶음 출처를 따라요" : "처음 시작"}</p>
+      <div class="row"><button class="primary" id="ok">확인</button><button class="sec" id="cancel">닫기</button></div></div>`;
+    const sq = scrim.querySelector("#sq");
+    if (sq) { sq.oninput = (e) => { q = e.target.value; const pos = e.target.selectionStart; draw(); const n = scrim.querySelector("#sq"); n.focus(); n.setSelectionRange(pos, pos); }; }
+    scrim.querySelectorAll("[data-src]").forEach((b) => (b.onclick = () => { const id = b.dataset.src; tr.tick(); chosen.has(id) ? chosen.delete(id) : chosen.add(id); draw(); }));
+    scrim.querySelector("#cancel").onclick = () => { scrim.remove(); tr.done("closed"); };
+    scrim.querySelector("#ok").onclick = async () => {
+      try { S = await call("app_set_node_parents", { node_id: nd.id, parents: [...chosen] }); } catch (e) { return toast(e.message); }
+      scrim.remove(); tr.done("saved", { changed: !sameSet(chosen, before) });
+      const ps = [...chosen].map((c) => itemById(c)?.letter).filter(Boolean).join("+");
+      await tellModel(`${summary()}\n학생이 ${tagOf(nd)}의 출처를 ${ps ? `${ps}(으)로` : grp ? "묶음 출처를 따르도록" : "처음 시작으로"} 고쳤습니다.`); render();
+    };
+  };
+  document.body.appendChild(scrim); draw();
 }
 
 function openGroup(g) {
@@ -1016,24 +1095,27 @@ if (demo) {
   render();
 } else {
   app = new App({ name: "판단 기록", version: "0.2.0" }, { availableDisplayModes: ["inline", "fullscreen"] });
-  let gotResult = false;
+  let gotResult = false, restored = false;
   app.ontoolresult = async (p) => {
     const sc = p?.structuredContent; if (!sc || !sc.mode) return;
     gotResult = true;
     // AI 쪽 결과에는 모드만 담고(사용량 절약), 전체 상태는 화면이 따로 받아 온다
     try { S = await call("app_get_state"); } catch { return; }
     mode = sc.mode === "start" ? "start" : sc.mode === "wrap" ? "wrap" : "canvas";
+    // 호스트가 예전 기준 창·판단 창 결과를 다시 보내 화면을 띄우면, 그 뒤에 학생이 캔버스에서 한 일이 있을 때는 창을 다시 열지 않는다(F-004)
+    const stale = sc.issued_at && S?.last_act_at && S.last_act_at > sc.issued_at;
     // 새로고침하면 호스트가 처음 결과(시작 화면)를 다시 보낸다. 그 뒤에 이미 시작한 탐색이 있으면 캔버스를 연다(U1).
     if (mode === "start" && S?.session && sc.issued_at && S.session.created_at > sc.issued_at) mode = "canvas";
-    if (sc.mode === "judge" && sc.target) { sel = sc.target; judgeCtx = { target: sc.target, why: sc.why, words: sc.student_words }; judgeReq = track("judge_request", { node_id: sc.target }); selSince = { id: sel, t: performance.now() }; }
+    if (!restored) { restored = true; restoreView(); }
+    if (sc.mode === "judge" && sc.target && !stale) { sel = sc.target; judgeCtx = { target: sc.target, why: sc.why, words: sc.student_words }; judgeReq = track("judge_request", { node_id: sc.target }); selSince = { id: sel, t: performance.now() }; }
     render();
-    if (sc.mode === "criterion") openCriterion(null, sc.student_words, undefined, sc.rank);
+    if (sc.mode === "criterion" && !stale) openCriterion(null, sc.student_words, undefined, sc.rank);
   };
   app.onhostcontextchanged = (ctx) => { if (ctx?.theme) applyTheme(ctx.theme); if (ctx?.displayMode) hostMode = ctx.displayMode; if (ctx?.availableDisplayModes) avail = ctx.availableDisplayModes; if (S) render(); };
   app.connect().then(async () => {
     const ctx = app.getHostContext?.(); applyTheme(ctx?.theme); hostMode = ctx?.displayMode || hostMode; avail = ctx?.availableDisplayModes || [];
     try { q6 = (await call("app_config")).q6 || ""; } catch {}
-    if (!S && !gotResult) { try { S = await call("app_get_state"); if (!gotResult) render(); } catch { root.innerHTML = `<p class="mut" style="padding:16px">불러오는 중…</p>`; } }
+    if (!S && !gotResult) { try { S = await call("app_get_state"); if (!gotResult) { mode = "canvas"; restored = true; restoreView(); render(); } } catch { root.innerHTML = `<p class="mut" style="padding:16px">불러오는 중…</p>`; } }
     setInterval(refresh, 10000);
   }).catch((e) => { root.innerHTML = `<p class="note" style="margin:16px">화면을 연결하지 못했어요: ${esc(e.message)}</p>`; });
 }
@@ -1099,6 +1181,7 @@ function demoCall(name, a) {
   }
   if (name === "app_resolve_idea") { const i = S.ideas.find((x) => x.id === a.idea_id); i.status = a.keep ? "kept" : "dismissed"; i.text_final = a.keep ? (a.text?.trim() || i.text_relayed) : null; if (a.related) i.related = a.related; i.about = a.concept ? "concept" : null; }
   if (name === "app_add_group") { const id = "g" + (S.groups.length + 1); S.groups.push({ id, num: S.groups.length + 1, kind: "round", name: a.name || null, label: a.name || `${S.groups.length + 1}라운드`, parents: a.parents, parents_auto: a.parents_auto && a.parents.length > 0, created_at: T, members: [] }); return { ...S, created_group: id }; }
+  if (name === "app_set_node_parents") { const n = S.nodes.find((x) => x.id === a.node_id); n.parents = a.parents; }
   if (name === "app_set_group") { const g = S.groups.find((x) => x.id === a.group_id); g.parents = a.parents; g.parents_auto = false; g.name = a.name || null; g.label = g.name || `${g.num}라운드`; }
   if (name === "app_add_cluster") { const id = "c" + (S.clusters.length + 1); S.clusters.push({ id, num: S.clusters.length + 1, name: a.name || null, label: a.name || `묶음 ${S.clusters.length + 1}`, members: a.members, created_at: T }); return { ...S, created_cluster: id }; }
   if (name === "app_update_cluster") { const c = S.clusters.find((x) => x.id === a.cluster_id);
