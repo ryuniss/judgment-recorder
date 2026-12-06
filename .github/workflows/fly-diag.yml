@@ -21,6 +21,6 @@ jobs:
           ' ex.json
           echo "--- 로그인 계정 수(이메일 없이)"
           curl -sf -H "Authorization: Bearer $ADMIN_KEY" https://judgment-recorder-3.fly.dev/admin/identities -o id.json
-          jq -r --slurpfile ex ex.json '($ex[0].participants|map(.code)) as $codes | ([.[]|.email]|unique) as $em | .[] | "identity provider=\(.provider) account#\($em|index(.email)) -> P\($codes|index(.code)) created=\(.created_at)"' id.json
+          jq -r --slurpfile ex ex.json '($ex[0].participants|map(.code)) as $codes | ([.[]|.email]|unique) as $em | .[] | .email as $e | .code as $c | "identity provider=\(.provider) account#\($em|index($e)) -> P\($codes|index($c)) created=\(.created_at)"' id.json
           echo "--- 참여자 만든 시각"
           jq -r '.participants|to_entries[]|"P\(.key) created=\(.value.created_at)"' ex.json
