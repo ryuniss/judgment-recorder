@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>워크숍 진행자</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#111}
+input,button{font:inherit;padding:6px 10px}table{border-collapse:collapse;width:100%;margin-top:12px;font-size:14px}
+td,th{border-bottom:1px solid #e3e3e3;padding:6px 8px;text-align:left}code{font-size:16px;letter-spacing:.1em}
+.mut{color:#666;font-size:13px}pre{white-space:pre-wrap;background:#f4f4f4;padding:10px;font-size:13px;max-height:400px;overflow:auto}
+</style>
+</head>
+<body>
+<h2>워크숍 진행자</h2>
+<p><input id="k" type="password" placeholder="ADMIN_KEY" size="40"> <button id="load">불러오기</button></p>
+<div id="out"></div>
+<p><input id="n" type="number" value="6" min="1" max="30" style="width:70px"> 개 <button id="mk">접속 코드 만들기</button></p>
+<pre id="tr" hidden></pre>
+<script>
+const $ = (id) => document.getElementById(id);
+$("k").value = sessionStorage.getItem("wk") || "";
+const H = () => ({ authorization: "Bearer " + $("k").value, "content-type": "application/json" });
+async function load() {
+  sessionStorage.setItem("wk", $("k").value);
+  const r = await fetch("/admin/workshop", { headers: H() });
+  if (!r.ok) { $("out").textContent = "키를 확인해 주세요."; return; }
+  const d = await r.json();
+  $("out").innerHTML = `<p class="mut">모델 ${d.model} (effort ${d.effort}) · API 키 ${d.ready ? "있음" : "<b>없음</b>"} · 전체 사용 $${d.usd_all} / $${d.usd_all_max} · 학생 주소 ${d.url}</p>
+  <table><tr><th>이름</th><th>코드</th><th>메시지</th><th>비용($)</th><th>이미지</th><th>마지막</th><th></th></tr>
+  ${d.codes.map((c) => `<tr><td>${c.label}</td><td><code>${c.code}</code></td><td>${c.turns_used}/${c.turns_max}</td><td>${c.usd_used} / ${c.usd_max}</td><td>${c.images}</td>
+    <td class="mut">${c.last ? new Date(c.last).toLocaleTimeString() : "-"}</td>
+    <td><button data-c="${c.code}" data-e="${c.enabled ? 0 : 1}">${c.enabled ? "막기" : "풀기"}</button> <button data-t="${c.code}">대화</button></td></tr>`).join("")}</table>`;
+  $("out").querySelectorAll("[data-c]").forEach((b) => b.onclick = async () => { await fetch("/admin/workshop/enable", { method: "POST", headers: H(), body: JSON.stringify({ code: b.dataset.c, enabled: b.dataset.e === "1" }) }); load(); });
+  $("out").querySelectorAll("[data-t]").forEach((b) => b.onclick = async () => { const t = await (await fetch("/admin/workshop/transcript/" + b.dataset.t, { headers: H() })).json(); $("tr").hidden = false; $("tr").textContent = t.map((m) => `[${m.role === "user" ? "학생" : "AI"}] ${m.shown}`).join("\n\n"); });
+}
+$("load").onclick = load;
+$("mk").onclick = async () => { const r = await fetch("/admin/workshop/codes", { method: "POST", headers: H(), body: JSON.stringify({ n: +$("n").value }) }); if (r.ok) load(); };
+if ($("k").value) load();
+setInterval(() => { if ($("k").value) load(); }, 30000);
+</script>
+</body>
+</html>

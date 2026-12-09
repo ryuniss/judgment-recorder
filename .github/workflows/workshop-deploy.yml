@@ -1,0 +1,62 @@
+# 워크숍용(일회성) 판단 모델 웹앱을 Fly.io의 별도 앱(judgment-workshop)에 배포한다.
+# 기존 judgment-recorder-3 앱·디스크·비밀값은 건드리지 않는다.
+# workshop 브랜치에 push하면 실행되지만, 저장소 비밀값 ANTHROPIC_API_KEY와 저장소 변수 WORKSHOP_DEPLOY=1이
+# 둘 다 있을 때만 실제로 배포한다(그 전에는 건너뜀).
+# 필요한 저장소 비밀값: FLY_API_TOKEN(기존 것 그대로), ADMIN_KEY(기존 것 그대로), ANTHROPIC_API_KEY(새로)
+# 이 저장소는 공개라 실행 기록도 공개된다: 비밀값을 출력하지 않는다.
+name: Fly deploy (workshop)
+on:
+  push:
+    branches: [workshop]
+    paths: ["workshop/server/**", ".github/workflows/workshop-deploy.yml"]
+concurrency: workshop-deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workshop/server
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+      GO: ${{ vars.WORKSHOP_DEPLOY }}
+      APP: judgment-workshop
+    steps:
+      - name: 준비 확인(키·배포 허락이 없으면 건너뜀)
+        id: guard
+        working-directory: .
+        run: |
+          if [ -n "$FLY_API_TOKEN" ] && [ "$HAS_KEY" = "true" ] && [ "$GO" = "1" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "준비 안 됨(FLY_API_TOKEN·ANTHROPIC_API_KEY·WORKSHOP_DEPLOY=1 중 빠진 것 있음) - 배포 건너뜀"; fi
+      - if: steps.guard.outputs.go == '1'
+        uses: actions/checkout@v4
+      - if: steps.guard.outputs.go == '1'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: 처음 한 번 - 앱 만들기
+        if: steps.guard.outputs.go == '1'
+        run: flyctl apps list --json | grep -q "\"$APP\"" || flyctl apps create "$APP"
+      - name: 처음 한 번 - 디스크(1GB, 도쿄) 만들기
+        if: steps.guard.outputs.go == '1'
+        run: |
+          if [ "$(flyctl volumes list -a "$APP" --json | grep -c '"name": *"wsdata"')" = "0" ]; then
+            flyctl volumes create wsdata -a "$APP" --region nrt --size 1 --yes
+          fi
+      - name: 비밀값 넣기(값은 출력하지 않음)
+        if: steps.guard.outputs.go == '1'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          args=("ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY")
+          [ -n "$ADMIN_KEY" ] && args+=("ADMIN_KEY=$ADMIN_KEY")
+          flyctl secrets set -a "$APP" --stage "${args[@]}" > /dev/null
+      - name: 배포
+        if: steps.guard.outputs.go == '1'
+        run: flyctl deploy -a "$APP" --remote-only --ha=false
+      - name: 서버 확인
+        if: steps.guard.outputs.go == '1'
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS "https://$APP.fly.dev/health"; then echo; echo "서버 정상"; exit 0; fi
+            sleep 6
+          done
+          echo "서버 응답 없음"; exit 1

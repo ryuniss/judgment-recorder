@@ -1,0 +1,40 @@
+# 워크숍용(일회성) 판단 모델 웹앱. 기존 judgment-recorder-3 와 다른 앱·다른 디스크를 쓴다.
+app = "judgment-workshop"
+primary_region = "nrt"   # 도쿄
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8787"
+  DATABASE_PATH = "/data/ws.sqlite3"
+  PUBLIC_URL = "https://judgment-workshop.fly.dev"
+  Q6_ON = "0"
+  WORKSHOP_MODEL = "claude-opus-5-5"
+  WORKSHOP_EFFORT = "medium"
+  WORKSHOP_MAX_TURNS = "150"      # 학생 1명 메시지 수 한도
+  WORKSHOP_MAX_USD_PER = "8"      # 학생 1명 비용 한도(달러)
+  WORKSHOP_MAX_USD_ALL = "50"     # 전체 비용 한도(달러)
+  # 비밀값은 GitHub 저장소 비밀값 → 워크플로가 넣는다: ANTHROPIC_API_KEY, ADMIN_KEY
+
+[[mounts]]
+  source = "wsdata"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
