@@ -59,6 +59,8 @@ const okCode = (c) => typeof c === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(c) &
 // 2차 DBR 원래 Q6 문장. 문장이 정해지면 환경 변수 Q6_TEXT에 그대로 넣는다(비우면 질문 지시 없이 판단만 알린다).
 // 기본 비활성화: Q6_ON=1일 때만 쓴다(문장이 있어도 꺼져 있음). 매 판단마다 묻는 것은 기록 부담을 되살리므로.
 const Q6_TEXT = process.env.Q6_ON === "1" ? (process.env.Q6_TEXT || "").trim() : "";
+// 이미지별 체류 기록(히트맵 분석용). 연구 설명문·동의서에 적은 뒤에만 DWELL_ON=1로 켠다. 끄면 화면이 아예 기록하지 않는다.
+const DWELL_ON = process.env.DWELL_ON === "1";
 const QUICK_FIX_MS = 10_000;
 // 판단 단어: '다음에 이 이미지로 무엇을 하나'로 나눈다(확정 정도: Goel 1995 / 확신: Christensen & Ball 2017).
 // 1·2차의 선택·보류·제외 기록은 DB에 그대로 두고, 새 기록만 아래 단어를 쓴다.
@@ -176,6 +178,13 @@ function burdenQuota(code) {
   if (arr.length >= 120) return false;
   arr.push(t); burdenHits.set(code, arr); return true;
 }
+// 체류 기록 묶음: 참여자당 1분에 30번까지(화면은 15초마다 한 번 보낸다)
+const dwellHits = new Map();
+function dwellQuota(code) {
+  const t = Date.now(), arr = (dwellHits.get(code) || []).filter((x) => t - x < 60_000);
+  if (arr.length >= 30) return false;
+  arr.push(t); dwellHits.set(code, arr); return true;
+}
 // 지금 기수: 연구자가 /admin/cohort로 바꾼다(기본값은 환경 변수 COHORT 또는 "기본")
 const currentCohort = () => db.prepare("SELECT value FROM settings WHERE key='current_cohort'").get()?.value || process.env.COHORT || "기본";
 const logEvent = (code, sid, type, payload) =>
@@ -183,7 +192,7 @@ const logEvent = (code, sid, type, payload) =>
 
 // ---------- MCP 서버 (참여 코드별) ----------
 // 화면을 바꿀 때마다 주소의 버전을 올린다(호스트가 이전 화면을 캐시해 두는 경우 대비)
-const VIEW_URI = "ui://judgment/canvas-v23.html";
+const VIEW_URI = "ui://judgment/canvas-v24.html";
 function buildViewHtml() {
   const bundle = fs.readFileSync(path.join(DIR, "node_modules/@modelcontextprotocol/ext-apps/dist/src/app-with-deps.js"), "utf8");
   const m = bundle.match(/export\{([^}]*)\};?\s*$/);
@@ -748,13 +757,20 @@ function mcpFor(code) {
   registerAppTool(server, "app_event", {
     description: "화면 조작 기록(초점 이동 등)",
     // burden: 기록 부담 측정(DR-012). 창을 연 시간, 출처를 누른 횟수, 결과(기록/닫음)를 남긴다. 화면·AI 사용량에는 영향 없음.
-    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view", "burden"]), node_id: z.string().optional(),
+    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view", "burden", "dwell"]), node_id: z.string().optional(),
       act: z.enum(["upload", "batch", "source_fix", "name", "criterion", "reason", "judge", "judge_request"]).optional(),
       outcome: z.enum(["ok", "cancel", "saved", "closed", "judged", "dismissed"]).optional(),
       ms: z.number().int().min(0).max(86_400_000).optional(), n: z.number().int().min(0).max(10_000).optional(),
-      count: z.number().int().min(0).max(100_000).optional(), via: z.string().max(24).optional(), changed: z.boolean().optional() },
+      count: z.number().int().min(0).max(100_000).optional(), via: z.string().max(24).optional(), changed: z.boolean().optional(),
+      // dwell: 이미지·메모별 머문 구간. n=노드 id, k=h(마우스)|p(패널), t=시작(화면 시계, ms), d=길이(ms). sent=보낸 시각(시계 차이 보정용)
+      segs: z.array(z.object({ n: z.string().max(64), k: z.enum(["h", "p"]), t: z.number().int().min(0), d: z.number().int().min(0).max(600_000) })).max(60).optional(),
+      sent: z.number().int().min(0).optional() },
     _meta: appOnly,
-  }, async ({ type, node_id, act, outcome, ms, n, count, via, changed }) => {
+  }, async ({ type, node_id, act, outcome, ms, n, count, via, changed, segs, sent }) => {
+    if (type === "dwell") {
+      if (DWELL_ON && segs?.length && dwellQuota(code)) logEvent(code, currentSession(code)?.id, "dwell", { segs, sent });
+      return { content: [{ type: "text", text: "ok" }] };
+    }
     if (type === "burden" && !act) throw new Error("act가 필요해요");
     if (type === "burden" && !burdenQuota(code)) return { content: [{ type: "text", text: "ok" }] };
     const extra = type === "burden" ? Object.fromEntries(Object.entries({ act, outcome, ms, n, count, via, changed }).filter(([, v]) => v !== undefined)) : {};
@@ -763,7 +779,7 @@ function mcpFor(code) {
   });
 
   registerAppTool(server, "app_config", { description: "화면 설정", inputSchema: {}, _meta: appOnly },
-    async () => ({ content: [{ type: "text", text: "ok" }], structuredContent: { q6: Q6_TEXT } }));
+    async () => ({ content: [{ type: "text", text: "ok" }], structuredContent: { q6: Q6_TEXT, dwell: DWELL_ON } }));
   return server;
 }
 

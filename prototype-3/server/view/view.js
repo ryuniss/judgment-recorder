@@ -17,6 +17,7 @@ const NODE_W = 180, NODE_H = 196, X_H = 96, COL = 250, ROW = 24, PAD = 40;
 const params = new URLSearchParams(location.search);
 const demo = params.has("demo");
 let app = null, S = null, mode = "canvas", q6 = "";
+let dwellOn = params.has("dwell"); // 체류 기록: 서버가 켜 둔 경우에만(app_config.dwell). 데모는 ?dwell로 확인
 let picking = false, picked = new Set(), showCluster = null; // 학생 묶음: 고르기 모드, 고른 이미지, 강조 중인 묶음
 let showMore = false, sel = null, scale = 1, toastTimer = null, hostMode = "inline", avail = [], judgeCtx = null;
 
@@ -44,11 +45,44 @@ function track(act, extra = {}) {
     },
   };
 }
+// ---------- 이미지별 체류 기록(DWELL · 히트맵 분석용) ----------
+// 서버가 DWELL_ON=1일 때만 켠다. 마우스가 이미지·메모 위에 머문 구간(h)과 패널에서 연 구간(p)만 남긴다.
+// 화면 좌표·이동 경로는 남기지 않는다(학생마다 배치가 달라 좌표는 비교할 수 없음). 서버로만 가고 AI에게는 전하지 않는다.
+// 마우스 위치는 시선이 아니다: '마우스 기반 탐색 지표'로만 해석한다. 실패해도 화면 동작에는 영향 없음.
+const DW_MIN = 300, DW_MAX = 60000; // 0.3초 미만은 지나가는 움직임, 1분 넘게 안 움직이면 거기서 끊는다
+const dw = { buf: [], hover: null, panel: null };
+function dwEnd(slot) {
+  const s = dw[slot]; if (!s) return; dw[slot] = null;
+  const d = Math.min(Date.now() - s.t, DW_MAX);
+  if (d >= DW_MIN) { dw.buf.push({ n: s.n, k: slot === "hover" ? "h" : "p", t: s.t, d }); if (dw.buf.length >= 40) dwFlush(); }
+}
+function dwSet(slot, n) {
+  if (!dwellOn || (dw[slot]?.n ?? null) === (n ?? null)) return;
+  dwEnd(slot);
+  if (n && document.visibilityState === "visible") dw[slot] = { n, t: Date.now() };
+}
+function dwFlush() {
+  if (!dw.buf.length) return;
+  const segs = dw.buf.splice(0, 60);
+  call("app_event", { type: "dwell", segs, sent: Date.now() }).catch(() => {});
+}
+function dwInit() {
+  const nodeOf = (el) => el?.closest?.(".node[data-node]")?.dataset.node || null;
+  root.addEventListener("pointerover", (e) => { if (e.pointerType !== "touch") dwSet("hover", nodeOf(e.target)); });
+  root.addEventListener("pointerout", (e) => { if (e.pointerType !== "touch") dwSet("hover", nodeOf(e.relatedTarget)); });
+  document.documentElement.addEventListener("pointerleave", () => dwSet("hover", null));
+  const stop = () => { dwEnd("hover"); dwEnd("panel"); dwFlush(); };
+  document.addEventListener("visibilitychange", () => (document.visibilityState === "visible" ? dwSet("panel", sel) : stop()));
+  window.addEventListener("pagehide", stop);
+  setInterval(() => { if (dw.hover && Date.now() - dw.hover.t >= DW_MAX) dwEnd("hover"); dwFlush(); }, 15000);
+  dwSet("panel", sel);
+}
 const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
 let selSince = { id: null, t: 0 }; // 패널에서 이미지를 연 시각(판단까지 걸린 시간)
 let judgeReq = null; // AI가 연 판단 창: 판단으로 끝났는지, 그냥 넘어갔는지
 function noteSel() {
   if (sel === selSince.id) return;
+  dwSet("panel", sel);
   if (judgeReq && judgeCtx && selSince.id === judgeCtx.target) { judgeReq.done("dismissed"); judgeReq = null; judgeCtx = null; }
   selSince = { id: sel, t: performance.now() };
 }
@@ -1093,6 +1127,7 @@ if (demo) {
   if (params.get("mode") === "judge") { sel = "n1"; judgeCtx = { target: "n1", why: "되돌아감", words: "아까 A가 오히려 나았던 것 같아" }; }
   if (params.get("mode") === "wrap") mode = "wrap";
   render();
+  if (dwellOn) dwInit();
 } else {
   app = new App({ name: "판단 기록", version: "0.2.0" }, { availableDisplayModes: ["inline", "fullscreen"] });
   let gotResult = false, restored = false;
@@ -1114,7 +1149,8 @@ if (demo) {
   app.onhostcontextchanged = (ctx) => { if (ctx?.theme) applyTheme(ctx.theme); if (ctx?.displayMode) hostMode = ctx.displayMode; if (ctx?.availableDisplayModes) avail = ctx.availableDisplayModes; if (S) render(); };
   app.connect().then(async () => {
     const ctx = app.getHostContext?.(); applyTheme(ctx?.theme); hostMode = ctx?.displayMode || hostMode; avail = ctx?.availableDisplayModes || [];
-    try { q6 = (await call("app_config")).q6 || ""; } catch {}
+    try { const cfg = await call("app_config"); q6 = cfg.q6 || ""; dwellOn = !!cfg.dwell; } catch {}
+    if (dwellOn) dwInit();
     if (!S && !gotResult) { try { S = await call("app_get_state"); if (!gotResult) { mode = "canvas"; restored = true; restoreView(); render(); } } catch { root.innerHTML = `<p class="mut" style="padding:16px">불러오는 중…</p>`; } }
     setInterval(refresh, 10000);
   }).catch((e) => { root.innerHTML = `<p class="note" style="margin:16px">화면을 연결하지 못했어요: ${esc(e.message)}</p>`; });
@@ -1191,6 +1227,7 @@ function demoCall(name, a) {
   if (name === "app_set_position") S.positions[a.item_id] = { x: a.x, y: a.y };
   if (name === "app_reset_positions") S.positions = {};
   if (name === "app_event" && a.type === "focus") S.focus_node_id = a.node_id;
+  if (name === "app_event" && a.type === "dwell") (window.__dwell ||= []).push(...a.segs); // 데모 확인용
   if (name === "app_config") return { q6 };
   return S;
 }
