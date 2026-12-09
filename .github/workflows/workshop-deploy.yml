@@ -2,7 +2,7 @@
 # 기존 judgment-recorder-3 앱·디스크·비밀값은 건드리지 않는다.
 # workshop 브랜치에 push하면 실행되지만, 저장소 비밀값 ANTHROPIC_API_KEY와 저장소 변수 WORKSHOP_DEPLOY=1이
 # 둘 다 있을 때만 실제로 배포한다(그 전에는 건너뜀).
-# 필요한 저장소 비밀값: FLY_API_TOKEN(기존 것 그대로), ADMIN_KEY(기존 것 그대로), ANTHROPIC_API_KEY(새로)
+# 필요한 저장소 비밀값: FLY_API_TOKEN(기존 것 그대로), ANTHROPIC_API_KEY(새로), 진행자 키 WORKSHOP_ADMIN_KEY(선택, 없으면 ADMIN_KEY)
 # 이 저장소는 공개라 실행 기록도 공개된다: 비밀값을 출력하지 않는다.
 name: Fly deploy (workshop)
 on:
@@ -44,7 +44,8 @@ jobs:
         if: steps.guard.outputs.go == '1'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          # 워크숍 전용 키(WORKSHOP_ADMIN_KEY)가 있으면 그것을, 없으면 기존 ADMIN_KEY를 쓴다
+          ADMIN_KEY: ${{ secrets.WORKSHOP_ADMIN_KEY || secrets.ADMIN_KEY }}
         run: |
           args=("ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY")
           [ -n "$ADMIN_KEY" ] && args+=("ADMIN_KEY=$ADMIN_KEY")
