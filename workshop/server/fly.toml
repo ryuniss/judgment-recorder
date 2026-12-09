@@ -10,6 +10,7 @@ primary_region = "nrt"   # 도쿄
   DATABASE_PATH = "/data/ws.sqlite3"
   PUBLIC_URL = "https://judgment-workshop.fly.dev"
   Q6_ON = "0"
+  DWELL_ON = "1"                  # 이미지별 체류 기록(히트맵 분석용). 끄려면 "0"
   WORKSHOP_MODEL = "claude-opus-5-5"
   WORKSHOP_EFFORT = "medium"
   WORKSHOP_MAX_TURNS = "150"      # 학생 1명 메시지 수 한도
