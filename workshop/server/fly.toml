@@ -10,11 +10,11 @@ primary_region = "nrt"   # 도쿄
   DATABASE_PATH = "/data/ws.sqlite3"
   PUBLIC_URL = "https://judgment-workshop.fly.dev"
   Q6_ON = "0"
-  GAZE_ON = "1"                   # 웹캠 시선 기록(학생이 화면에서 동의·보정 후). 끄려면 "0"
+  GAZE_ON = "0"                   # 웹캠 시선 기록. 강의실 모니터에 카메라가 없어 끔. 카메라가 있는 환경에서만 "1"
   DWELL_ON = "1"                  # 이미지별 체류 기록(히트맵 분석용). 끄려면 "0"
   WORKSHOP_MODEL = "claude-opus-5-5"
   WORKSHOP_EFFORT = "medium"
-  WORKSHOP_MAX_TURNS = "150"      # 학생 1명 메시지 수 한도
+  WORKSHOP_MAX_TURNS = "100000"   # 학생 1명 메시지 수 한도 — 사실상 없음
   WORKSHOP_MAX_USD_PER = "100"    # 학생 1명 비용 한도(달러) — 사실상 없음(전체 한도와 같게)
   WORKSHOP_MAX_USD_ALL = "100"    # 전체 비용 한도(달러)
   # 비밀값은 GitHub 저장소 비밀값 → 워크플로가 넣는다: ANTHROPIC_API_KEY, ADMIN_KEY
