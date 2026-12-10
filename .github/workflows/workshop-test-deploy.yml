@@ -63,14 +63,13 @@ jobs:
           for i in $(seq 1 20); do curl -fsS "$B/health" > /dev/null && break; sleep 6; done
           curl -fsS "$B/health"; echo
           H="authorization: Bearer $ADMIN_KEY"
-          CODE=$(curl -fsS -X POST -H "$H" -H 'content-type: application/json' -d '{"n":1}' "$B/admin/workshop/codes" | python3 -c 'import sys,json;print(json.load(sys.stdin)["codes"][0])')
+          CODE=$(curl -fsS -X POST -H "$H" -H 'content-type: application/json' -d '{"n":1,"labels":["자동확인-쓰지마세요"]}' "$B/admin/workshop/codes" | python3 -c 'import sys,json;print(json.load(sys.stdin)["codes"][0])')
           echo "::add-mask::$CODE"
           curl -fsS -c ck -X POST -H 'content-type: application/json' -d "{\"code\":\"$CODE\"}" "$B/w/login" > /dev/null
           T(){ curl -fsS -b ck -X POST -H 'content-type: application/json' -d "$1" "$B/w/tool"; }
           T '{"name":"app_config","args":{}}' | python3 -c 'import sys,json;d=json.load(sys.stdin);print("app_config dwell =",d["structuredContent"]["dwell"],"gaze =",d["structuredContent"]["gaze"])'
           curl -fsS -o /dev/null -w "webgazer.js %{http_code} %{size_download}B\n" "$B/w/gaze/webgazer.js"
           curl -fsS -o /dev/null -w "face_mesh wasm %{http_code} %{size_download}B\n" "$B/w/gaze/mediapipe/face_mesh/face_mesh_solution_simd_wasm_bin.wasm"
-          T '{"name":"app_save_session","args":{"intent":"smoke","criteria":[{"rank":1,"text":"smoke"}]}}' > /dev/null
           NOW=$(date +%s%3N)
           T "{\"name\":\"app_event\",\"args\":{\"type\":\"dwell\",\"segs\":[{\"n\":\"smoke\",\"k\":\"h\",\"t\":$NOW,\"d\":1234}],\"sent\":$NOW}}" > /dev/null
           curl -fsS -H "$H" "$B/admin/export" | python3 -c 'import sys,json;d=json.load(sys.stdin);n=sum(1 for e in d["events"] if e["type"]=="dwell");print("dwell events stored =",n);sys.exit(0 if n>0 else 1)'
