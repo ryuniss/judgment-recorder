@@ -56,6 +56,7 @@ form.in .primary{min-height:36px;font-size:14px}
     </form>
   </div>
 </div>
+<script src="/w/gaze.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -93,6 +94,7 @@ async function start() {
   for (const m of me.messages) add(m.role === "user" ? "user" : "ai", m.role === "user" ? esc(m.text) : md(m.text));
   showLimits(me.limits);
   if (!me.ready) add("err", "서버에 API 키가 아직 없어 대화를 할 수 없어요. 진행자에게 알려 주세요.");
+  window.__gaze?.init();
 }
 
 $("go").onclick = async () => {
@@ -102,7 +104,7 @@ $("go").onclick = async () => {
   start();
 };
 $("code").onkeydown = (e) => { if (e.key === "Enter") $("go").click(); };
-$("out").onclick = async () => { await fetch("/w/logout", { method: "POST" }); location.reload(); };
+$("out").onclick = async () => { await window.__gaze?.logout(); await fetch("/w/logout", { method: "POST" }); location.reload(); };
 
 $("t").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("f").requestSubmit(); } };
 $("f").onsubmit = (e) => { e.preventDefault(); const v = $("t").value.trim(); if (v) { $("t").value = ""; submit(v); } };

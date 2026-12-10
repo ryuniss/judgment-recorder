@@ -7,6 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
+import express from "express";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -213,6 +214,9 @@ export function mountWorkshop({ app, db, mcpFor, RULES, PUBLIC_URL, ADMIN_KEY, n
 
   // ---- 진행자 ----
   const admin = (req, res, next) => (ADMIN_KEY.length >= 24 && req.get("authorization") === `Bearer ${ADMIN_KEY}` ? next() : res.sendStatus(401));
+  // 시선 기록: 화면 스크립트와 WebGazer(학생 브라우저에서만 돈다). 서버 설정이 꺼져 있으면 화면이 쓰지 않는다.
+  app.get("/w/gaze.js", (_q, res) => { res.set("Cache-Control", "no-cache"); res.type("js").sendFile(path.join(DIR, "view/workshop-gaze.js")); });
+  app.use("/w/gaze", express.static(path.join(DIR, "node_modules/webgazer/dist"), { maxAge: "7d", index: false }));
   app.get("/w/admin", (_q, res) => { noStore(res); res.type("html").send(fs.readFileSync(path.join(DIR, "view/workshop-admin.html"), "utf8")); });
   app.get("/admin/workshop", admin, (_q, res) => {
     const rows = db.prepare("SELECT * FROM ws_codes ORDER BY created_at").all().map((r) => ({ ...r, ...limits(r.code),

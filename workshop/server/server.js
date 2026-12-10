@@ -61,6 +61,8 @@ const okCode = (c) => typeof c === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(c) &
 const Q6_TEXT = process.env.Q6_ON === "1" ? (process.env.Q6_TEXT || "").trim() : "";
 // 이미지별 체류 기록(히트맵 분석용). 연구 설명문·동의서에 적은 뒤에만 DWELL_ON=1로 켠다. 끄면 화면이 아예 기록하지 않는다.
 const DWELL_ON = process.env.DWELL_ON === "1";
+// 웹캠 시선 기록(워크숍 화면만). 동의서에 카메라 사용을 적은 뒤에만 GAZE_ON=1. 영상은 학생 컴퓨터 안에서만 쓰고, 서버에는 이미지별 시간만 온다.
+const GAZE_ON = process.env.GAZE_ON === "1";
 const QUICK_FIX_MS = 10_000;
 // 판단 단어: '다음에 이 이미지로 무엇을 하나'로 나눈다(확정 정도: Goel 1995 / 확신: Christensen & Ball 2017).
 // 1·2차의 선택·보류·제외 기록은 DB에 그대로 두고, 새 기록만 아래 단어를 쓴다.
@@ -757,18 +759,26 @@ function mcpFor(code) {
   registerAppTool(server, "app_event", {
     description: "화면 조작 기록(초점 이동 등)",
     // burden: 기록 부담 측정(DR-012). 창을 연 시간, 출처를 누른 횟수, 결과(기록/닫음)를 남긴다. 화면·AI 사용량에는 영향 없음.
-    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view", "burden", "dwell"]), node_id: z.string().optional(),
+    inputSchema: { type: z.enum(["focus", "upload_cancel", "zoom_fit", "wrap_view", "burden", "dwell", "gaze_cal"]), node_id: z.string().optional(),
       act: z.enum(["upload", "batch", "source_fix", "name", "criterion", "reason", "judge", "judge_request"]).optional(),
       outcome: z.enum(["ok", "cancel", "saved", "closed", "judged", "dismissed"]).optional(),
       ms: z.number().int().min(0).max(86_400_000).optional(), n: z.number().int().min(0).max(10_000).optional(),
       count: z.number().int().min(0).max(100_000).optional(), via: z.string().max(24).optional(), changed: z.boolean().optional(),
       // dwell: 이미지·메모별 머문 구간. n=노드 id, k=h(마우스)|p(패널), t=시작(화면 시계, ms), d=길이(ms). sent=보낸 시각(시계 차이 보정용)
-      segs: z.array(z.object({ n: z.string().max(64), k: z.enum(["h", "p"]), t: z.number().int().min(0), d: z.number().int().min(0).max(600_000) })).max(60).optional(),
-      sent: z.number().int().min(0).optional() },
+      segs: z.array(z.object({ n: z.string().max(64), k: z.enum(["h", "p", "g"]), t: z.number().int().min(0), d: z.number().int().min(0).max(600_000) })).max(60).optional(),
+      sent: z.number().int().min(0).optional(),
+      // gaze_cal: 시선 보정 결과. acc=검증 점 오차 중앙값(px, 얼굴을 못 찾으면 null), w·h=화면 크기, pts=보정 점 수, reuse=저장된 보정을 다시 씀
+      cal: z.object({ acc: z.number().int().min(0).max(10_000).nullable(), w: z.number().int().min(0).max(20_000), h: z.number().int().min(0).max(20_000),
+        pts: z.number().int().min(0).max(100), reuse: z.boolean() }).optional() },
     _meta: appOnly,
-  }, async ({ type, node_id, act, outcome, ms, n, count, via, changed, segs, sent }) => {
+  }, async ({ type, node_id, act, outcome, ms, n, count, via, changed, segs, sent, cal }) => {
     if (type === "dwell") {
-      if (DWELL_ON && segs?.length && dwellQuota(code)) logEvent(code, currentSession(code)?.id, "dwell", { segs, sent });
+      const keep = (segs || []).filter((x) => (x.k === "g" ? GAZE_ON : DWELL_ON)); // 꺼진 종류는 버린다
+      if (keep.length && dwellQuota(code)) logEvent(code, currentSession(code)?.id, "dwell", { segs: keep, sent });
+      return { content: [{ type: "text", text: "ok" }] };
+    }
+    if (type === "gaze_cal") {
+      if (GAZE_ON && cal && dwellQuota(code)) logEvent(code, currentSession(code)?.id, "gaze_cal", cal);
       return { content: [{ type: "text", text: "ok" }] };
     }
     if (type === "burden" && !act) throw new Error("act가 필요해요");
@@ -779,7 +789,7 @@ function mcpFor(code) {
   });
 
   registerAppTool(server, "app_config", { description: "화면 설정", inputSchema: {}, _meta: appOnly },
-    async () => ({ content: [{ type: "text", text: "ok" }], structuredContent: { q6: Q6_TEXT, dwell: DWELL_ON } }));
+    async () => ({ content: [{ type: "text", text: "ok" }], structuredContent: { q6: Q6_TEXT, dwell: DWELL_ON, gaze: GAZE_ON } }));
   return server;
 }
 
