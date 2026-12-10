@@ -16,7 +16,7 @@ td,th{border-bottom:1px solid #e3e3e3;padding:6px 8px;text-align:left}code{font-
 <p><input id="k" type="password" placeholder="ADMIN_KEY" size="40"> <button id="load">불러오기</button></p>
 <div id="out"></div>
 <p><input id="n" type="number" value="6" min="1" max="30" style="width:70px"> 개 <button id="mk">접속 코드 만들기</button></p>
-<p><button id="ex">전체 기록 내려받기(JSON)</button></p>
+<p><button id="ex">전체 기록 내려받기(JSON)</button> <button id="exi">이미지 전체 내려받기(ZIP)</button></p>
 <pre id="tr" hidden></pre>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -38,6 +38,7 @@ async function load() {
 $("load").onclick = load;
 $("mk").onclick = async () => { const r = await fetch("/admin/workshop/codes", { method: "POST", headers: H(), body: JSON.stringify({ n: +$("n").value }) }); if (r.ok) load(); };
 $("ex").onclick = async () => { const r = await fetch("/admin/workshop/export", { headers: H() }); if (!r.ok) return alert("키를 확인해 주세요."); const b = await r.blob(); const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "workshop-export.json"; a.click(); };
+$("exi").onclick = async () => { $("exi").textContent = "준비 중…"; const r = await fetch("/admin/workshop/images.zip", { headers: H() }); $("exi").textContent = "이미지 전체 내려받기(ZIP)"; if (!r.ok) return alert("키를 확인해 주세요."); const b = await r.blob(); const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "workshop-images.zip"; a.click(); };
 if ($("k").value) load();
 setInterval(() => { if ($("k").value) load(); }, 30000);
 </script>

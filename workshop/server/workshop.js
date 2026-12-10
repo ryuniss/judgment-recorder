@@ -254,6 +254,32 @@ export function mountWorkshop({ app, db, mcpFor, RULES, PUBLIC_URL, ADMIN_KEY, n
       nodes, node_judgments: t("node_judgments"), ideas: t("ideas"), utterances: t("utterances"), prompts: t("prompts"), positions: t("positions"), events: t("events"), review_triggers: t("review_triggers"),
       images: [...new Set(nodes.flatMap((n) => [n.image_id]).filter(Boolean))].map((i) => ({ id: i, url: `${PUBLIC_URL}/img/${i}` })) });
   });
+  // 이미지 전체를 ZIP 하나로(압축 없이 담기만: 이미지는 이미 압축돼 있음). 파일 이름 = 학생_알파벳_이미지id
+  app.get("/admin/workshop/images.zip", admin, async (_q, res) => {
+    // 한 장씩 읽어 바로 보낸다(메모리에 다 올리지 않음)
+    const list = db.prepare(`SELECT n.letter, n.image_id, w.label FROM nodes n JOIN sessions s ON s.id=n.session_id
+      LEFT JOIN ws_codes w ON w.code=s.code WHERE n.image_id IS NOT NULL ORDER BY s.code, n.created_at`).all();
+    const one = db.prepare("SELECT mime, data FROM images WHERE id=?");
+    const crcT = Array.from({ length: 256 }, (_, k) => { let c = k; for (let j = 0; j < 8; j++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+    const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+    res.set({ "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="workshop-images.zip"` });
+    const central = []; let off = 0, count = 0;
+    for (const r0 of list) {
+      const img = one.get(r0.image_id); if (!img) continue;
+      const r = { ...r0, ...img };
+      const ext = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" }[r.mime] || "bin";
+      const name = Buffer.from(`${(r.label || "학생").replace(/[\\/:*?"<>|\s]+/g, "_")}_${r.letter}_${r.image_id}.${ext}`, "utf8");
+      const data = Buffer.from(r.data), c = crc(data);
+      const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6); lh.writeUInt16LE(0, 8);
+      lh.writeUInt32LE(c, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(name.length, 26);
+      const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x0800, 8);
+      ch.writeUInt32LE(c, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(name.length, 28); ch.writeUInt32LE(off, 42);
+      res.write(lh); res.write(name); if (!res.write(data)) await new Promise((ok) => res.once("drain", ok)); central.push(ch, name); off += 30 + name.length + data.length; count++;
+    }
+    const cd = Buffer.concat(central), end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(off, 16);
+    res.end(Buffer.concat([cd, end]));
+  });
   app.get("/admin/workshop/transcript/:code", admin, (req, res) => {
     res.json(db.prepare("SELECT role, shown, created_at FROM ws_messages WHERE code=? AND shown IS NOT NULL ORDER BY id").all(req.params.code));
   });
