@@ -15,8 +15,8 @@ primary_region = "nrt"   # 도쿄
   WORKSHOP_MODEL = "claude-opus-5-5"
   WORKSHOP_EFFORT = "medium"
   WORKSHOP_MAX_TURNS = "150"      # 학생 1명 메시지 수 한도
-  WORKSHOP_MAX_USD_PER = "8"      # 학생 1명 비용 한도(달러)
-  WORKSHOP_MAX_USD_ALL = "50"     # 전체 비용 한도(달러)
+  WORKSHOP_MAX_USD_PER = "100"    # 학생 1명 비용 한도(달러) — 사실상 없음(전체 한도와 같게)
+  WORKSHOP_MAX_USD_ALL = "100"    # 전체 비용 한도(달러)
   # 비밀값은 GitHub 저장소 비밀값 → 워크플로가 넣는다: ANTHROPIC_API_KEY, ADMIN_KEY
 
 [[mounts]]
