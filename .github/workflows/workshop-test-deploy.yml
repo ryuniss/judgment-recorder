@@ -48,12 +48,12 @@ jobs:
           [ -n "$ANTHROPIC_API_KEY" ] && args+=("ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY")
           [ -n "$ADMIN_KEY" ] && args+=("ADMIN_KEY=$ADMIN_KEY")
           if [ ${#args[@]} -gt 0 ]; then flyctl secrets set -a "$APP" --stage "${args[@]}" > /dev/null; fi
-      - name: 배포(DWELL_ON=1, GAZE_ON=1, 비용 한도 낮춤)
+      - name: 배포(DWELL_ON=1, GAZE_ON=1, 비용 한도 전체 50·학생 20달러)
         if: env.ACTION == 'deploy'
         run: >
           flyctl deploy -a "$APP" --remote-only --ha=false
           --env PUBLIC_URL=https://$APP.fly.dev --env DWELL_ON=1 --env GAZE_ON=1
-          --env WORKSHOP_MAX_USD_ALL=5 --env WORKSHOP_MAX_USD_PER=2
+          --env WORKSHOP_MAX_USD_ALL=50 --env WORKSHOP_MAX_USD_PER=20
       - name: 서버 확인 + 체류 기록 저장 확인(서버 쪽)
         if: env.ACTION == 'deploy'
         env:
