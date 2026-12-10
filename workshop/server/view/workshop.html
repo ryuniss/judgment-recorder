@@ -18,6 +18,10 @@ input,textarea{font:inherit;font-size:15px;border:1px solid var(--line2);border-
 .app{display:none;height:100%}
 .app.on{display:flex}
 #canvas{flex:1;border:0;min-width:0;height:100%}
+#canvas[hidden]{display:none}
+.wait{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--soft);color:var(--mut);font-size:14px;line-height:1.8;text-align:center}
+.wait[hidden]{display:none}
+.wait b{color:var(--ink)}
 .chat{width:400px;max-width:42vw;border-left:1px solid var(--line);display:flex;flex-direction:column;height:100%}
 .chat header{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;font-size:13px}
 .chat header b{font-size:14px}.chat header .sp{flex:1}
@@ -46,7 +50,8 @@ form.in .primary{min-height:36px;font-size:14px}
   <div class="err" id="lerr"></div>
 </div>
 <div class="app" id="app">
-  <iframe id="canvas" title="판단 기록 캔버스"></iframe>
+  <div class="wait" id="wait"><p style="margin:0">오른쪽 대화창에 <b>"판단 기록으로 탐색을 시작할게요"</b>를 보내면<br>여기에 판단 기록 캔버스가 열려요.</p></div>
+  <iframe id="canvas" title="판단 기록 캔버스" hidden></iframe>
   <div class="chat">
     <header><b>대화</b><span id="who"></span><span class="sp"></span><button id="out" type="button">나가기</button></header>
     <div id="log"><p class="empty">먼저 "판단 기록으로 탐색을 시작할게요"라고 보내 보세요.</p></div>
@@ -61,18 +66,27 @@ form.in .primary{min-height:36px;font-size:14px}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const md = (s) => esc(s).replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/`([^`\n]+)`/g, "<code>$1</code>");
-let view = null, ctx = [], sending = false;
+let view = null, ctx = [], sending = false, pendingUi = [];
 const TOOL_WORDS = { open_canvas: "캔버스를 열었어요", open_judgment: "판단 창을 열었어요", open_criterion: "기준 기록 창을 열었어요", end_session: "정리 화면을 열었어요",
   note_idea: "메모를 캔버스에 올렸어요", note_judgment: "대화 판단을 기록했어요", note_summary: "정리를 캔버스에 올렸어요", note_prompt: "프롬프트 카드를 만들었어요",
   propose_criterion: "기준 정리 제안을 올렸어요", view_image: "이미지를 보는 중", get_canvas_state: "캔버스를 읽는 중" };
 
 // 캔버스(iframe)가 부르는 호스트 기능
 window.__jr = {
-  register(app) { view = app; },
+  register(app) { view = app; const q = pendingUi; pendingUi = []; q.forEach((r) => view.ontoolresult?.(r)); },
   context(text) { if (text) { ctx.push(text); if (ctx.length > 12) ctx.shift(); } },
   send(text) { if (text) submit(text); },
 };
 
+// 캔버스는 AI가 open_canvas를 부를 때 처음 연다(그 전에는 안내만)
+function openCanvas() {
+  if (!$("canvas").hidden) return;
+  $("wait").hidden = true; $("canvas").hidden = false; $("canvas").src = "/w/canvas";
+}
+function onUi(result) {
+  if ($("canvas").hidden) { openCanvas(); pendingUi.push(result); return; } // 캔버스가 뜨면 이 결과부터 보여 준다
+  if (view) view.ontoolresult?.(result); else pendingUi.push(result);
+}
 function add(cls, html) {
   $("log").querySelector(".empty")?.remove();
   const d = document.createElement("div"); d.className = "m " + cls; d.innerHTML = html; $("log").appendChild(d);
@@ -90,7 +104,7 @@ async function start() {
   const me = await r.json();
   $("login").style.display = "none"; $("app").classList.add("on");
   $("who").textContent = me.label ? "· " + me.label : "";
-  if (!$("canvas").src) $("canvas").src = "/w/canvas";
+  if (me.canvas) openCanvas();
   for (const m of me.messages) add(m.role === "user" ? "user" : "ai", m.role === "user" ? esc(m.text) : md(m.text));
   showLimits(me.limits);
   if (!me.ready) add("err", "서버에 API 키가 아직 없어 대화를 할 수 없어요. 진행자에게 알려 주세요.");
@@ -127,8 +141,8 @@ async function submit(text) {
         const ev = JSON.parse(line);
         if (ev.t === "text") { buf += ev.d; got = true; ai.innerHTML = md(buf); $("log").scrollTop = $("log").scrollHeight; }
         else if (ev.t === "tool") { if (TOOL_WORDS[ev.name]) add("tool", esc("· " + TOOL_WORDS[ev.name])); }
-        else if (ev.t === "ui") view?.ontoolresult?.(ev.result);
-        else if (ev.t === "refresh") view?.ontoolresult?.({ structuredContent: { mode: "canvas" } });
+        else if (ev.t === "ui") onUi(ev.result);
+        else if (ev.t === "refresh") { if (view && !$("canvas").hidden) view.ontoolresult?.({ structuredContent: { mode: "canvas" } }); }
         else if (ev.t === "error") add("err", esc(ev.error));
         else if (ev.t === "done") showLimits(ev.limits);
       }

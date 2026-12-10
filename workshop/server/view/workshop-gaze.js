@@ -18,6 +18,8 @@
   // ---- 시선 위치 → 대상(이미지 id, _chat, _canvas) ----
   function targetAt(x, y) {
     const fr = $("canvas"), r = fr?.getBoundingClientRect();
+    const w = $("wait")?.getBoundingClientRect(); // 캔버스가 열리기 전 안내 영역
+    if (w && w.width && x >= w.left && x < w.right && y >= w.top && y < w.bottom) return "_canvas";
     if (r && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
       let el = null;
       try { el = fr.contentDocument?.elementFromPoint(x - r.left, y - r.top); } catch { /* 아직 안 열림 */ }

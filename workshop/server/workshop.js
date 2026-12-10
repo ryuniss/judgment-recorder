@@ -28,7 +28,7 @@ const price = PRICES[MODEL] || PRICES["claude-opus-5-5"];
 
 const WORKSHOP_NOTE = `
 워크숍 환경:
-- 이 대화는 워크숍 전용 웹 화면이다. 학생 화면 왼쪽에 판단 기록 캔버스가 항상 열려 있고, 오른쪽이 이 대화창이다. open_canvas 등 화면 도구를 부르면 왼쪽 캔버스가 그 상태로 바뀐다.
+- 이 대화는 워크숍 전용 웹 화면이다. 오른쪽이 이 대화창이고, 왼쪽은 처음에는 안내만 보이다가 네가 open_canvas를 부르면 판단 기록 캔버스가 열린다. 다른 화면 도구를 부르면 캔버스가 그 상태로 바뀐다.
 - 너는 이미지를 만들 수 없다. 학생은 Vizcom 같은 생성 도구에서 이미지를 만들어 캔버스에 올린다. 필요하면 note_prompt로 프롬프트를 써 준다.
 - 학생 메시지 앞의 [캔버스에서 학생이 한 일]은 학생이 캔버스에서 직접 한 기록을 화면이 알려 주는 것이다. 학생이 쓴 말이 아니다.
 - 한국어로, 짧고 대화하듯 답한다.`;
@@ -139,7 +139,9 @@ export function mountWorkshop({ app, db, mcpFor, RULES, PUBLIC_URL, ADMIN_KEY, n
 
   app.get("/w/me", need, (req, res) => {
     const shown = db.prepare("SELECT role, shown FROM ws_messages WHERE code=? AND shown IS NOT NULL ORDER BY id").all(req.ws.code);
-    res.json({ label: req.ws.label, messages: shown.map((m) => ({ role: m.role, text: m.shown })), limits: limits(req.ws.code), ready: !!anthropic });
+    // 캔버스는 AI가 open_canvas를 한 번이라도 부른 뒤에만 연다(3차 모델과 같은 시작). 새로고침해도 그 상태를 이어 간다.
+    const opened = !!db.prepare("SELECT 1 FROM ws_messages WHERE code=? AND role='assistant' AND content LIKE ? LIMIT 1").get(req.ws.code, '%"open_canvas"%');
+    res.json({ label: req.ws.label, messages: shown.map((m) => ({ role: m.role, text: m.shown })), limits: limits(req.ws.code), ready: !!anthropic, canvas: opened });
   });
 
   // 캔버스(화면)가 부르는 도구: app_* 만
