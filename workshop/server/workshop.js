@@ -243,6 +243,17 @@ export function mountWorkshop({ app, db, mcpFor, RULES, PUBLIC_URL, ADMIN_KEY, n
     db.prepare("UPDATE ws_codes SET enabled=? WHERE code=?").run(req.body?.enabled ? 1 : 0, String(req.body?.code || ""));
     res.json({ ok: true });
   });
+  // 전체 내려받기(읽기만): 코드·대화(학생에게 보인 그대로)·사용량 + 캔버스 기록 전부. 이미지는 주소로(앱을 지우기 전에 받아 둘 것)
+  app.get("/admin/workshop/export", admin, (_q, res) => {
+    const t = (n) => db.prepare(`SELECT * FROM ${n}`).all();
+    const nodes = t("nodes");
+    res.set("Content-Disposition", `attachment; filename="workshop-export-${now().slice(0, 16).replace(/[:T]/g, "-")}.json"`);
+    res.json({ exported_at: now(), model: MODEL, codes: t("ws_codes"),
+      chat: db.prepare("SELECT code, role, shown, created_at FROM ws_messages WHERE shown IS NOT NULL ORDER BY id").all(),
+      usage: t("ws_usage"), sessions: t("sessions"), criteria: t("criteria"), concepts: t("concepts"), rounds: t("rounds"), cluster_members: t("cluster_members"),
+      nodes, node_judgments: t("node_judgments"), ideas: t("ideas"), utterances: t("utterances"), prompts: t("prompts"), positions: t("positions"), events: t("events"), review_triggers: t("review_triggers"),
+      images: [...new Set(nodes.flatMap((n) => [n.image_id]).filter(Boolean))].map((i) => ({ id: i, url: `${PUBLIC_URL}/img/${i}` })) });
+  });
   app.get("/admin/workshop/transcript/:code", admin, (req, res) => {
     res.json(db.prepare("SELECT role, shown, created_at FROM ws_messages WHERE code=? AND shown IS NOT NULL ORDER BY id").all(req.params.code));
   });
